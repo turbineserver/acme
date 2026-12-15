@@ -1,0 +1,63 @@
+module dev.turbineserver.acme
+
+// What automatic certificates tell the program that runs them: the status of each, to read at any time,
+// and the events as they come.
+
+import avin.log
+import avin.time.Instant
+
+// Why the last attempt to get a certificate gave none: how many have failed since one last did, and when
+// the next is made. An attempt the program did not live to finish counts as a failed one. It is kept in
+// the storage, so it outlives the program, and every instance waits for the same time.
+data CertificateFailure(reason: string, attempts: int, failedAt: Instant, retryAt: Instant)
+
+// How the certificate of one name stands. `notBefore` and `notAfter` are those of the one presented now,
+// `None` where there is none yet, and `renewAt` is when another is asked for. `failure` is there from a
+// failed attempt until one succeeds, and `storageProblem` while the storage does not do what it is asked.
+data CertificateStatus(
+    name: string,
+    notBefore: Option[Instant],
+    notAfter: Option[Instant],
+    renewAt: Option[Instant],
+    failure: Option[CertificateFailure],
+    storageProblem: Option[string]
+)
+
+impl CertificateStatus
+  // Whether there is a certificate and `at` is within its dates.
+  isValid(at: Instant) -> bool = notBefore.exists(from -> from <= at) && notAfter.exists(until -> at <= until)
+
+// Something that happened to the certificate of one name. An event holds no private key, and shows as a
+// sentence.
+data CertificateEvent
+  // The authority gave a certificate, valid until `notAfter`, which is presented from now on.
+  Obtained(name: string, notAfter: Instant)
+  // A certificate another instance obtained was found in the storage, and is presented from now on.
+  PickedUp(name: string, notAfter: Instant)
+  // An attempt to get a certificate failed. `error` is the client's error, or `None` where it was the
+  // storage that failed. The certificate there was goes on being presented.
+  Failed(name: string, failure: CertificateFailure, error: Option[AcmeError])
+  // What the storage has under `key` cannot be used. A certificate is asked for in its place, and so is an
+  // account.
+  Damaged(name: string, key: string, reason: string)
+  // The storage did not do what it was asked. It is asked again at the next look.
+  StorageFailed(name: string, reason: string)
+
+impl CertificateEvent
+  // Whether it says that something is wrong.
+  isTrouble -> bool = self match
+    Obtained(_, _) | PickedUp(_, _) -> false
+    _ -> true
+
+impl Display for CertificateEvent
+  display(out: Writer, spec: FormatSpec) = out.writeField(self match
+    Obtained(name, until) -> s"a certificate for $name was obtained, valid until $until"
+    PickedUp(name, until) -> s"a certificate for $name was found in the storage, valid until $until"
+    Failed(name, failure, _) ->
+      s"no certificate for $name at attempt ${failure.attempts}: ${failure.reason}; the next is at ${failure.retryAt}"
+    Damaged(name, key, reason) -> s"what is stored as $key for $name cannot be used: $reason"
+    StorageFailed(name, reason) -> s"the certificate storage failed for $name: $reason", spec)
+
+// Writes `event` to the default log, as a warning where it says that something is wrong.
+logEvent(event: CertificateEvent) =
+  if event.isTrouble then log.warn(event.toString()) else log.info(event.toString())

@@ -1,0 +1,84 @@
+module tests
+
+// What a server presents in a real TLS 1.2 handshake, which sends its certificate in the clear: how the
+// tests' authority looks at a `tls-alpn-01` challenge, whose certificate no TLS client accepts, and how a
+// test sees which certificate a name has without trusting it. The handshake is left once it is seen.
+import avin.crypto.x509.{Certificate, certificateFromDer}
+import avin.net.TcpStream
+import avin.time.seconds
+
+// A server's answer: its certificate, and the application protocol it chose.
+data Presented(certificate: Certificate, protocol: Option[string])
+
+private two(n: int) -> Vector[byte] = [byte(n / 256), byte(n % 256)]
+
+// `body` after its length in two bytes.
+private sized(body: Vector[byte]) -> Vector[byte] = two(body.length) ++ body
+
+private extension(kind: int, body: Vector[byte]) -> Vector[byte] = two(kind) ++ sized(body)
+
+// A ClientHello for `name`, or for none where it is empty, offering `protocols`.
+private helloFor(name: string, protocols: Vector[string]) -> Vector[byte]
+  val named = if name.isEmpty then Vector.empty[byte]()
+  else extension(0, sized(Vector(byte(0)) ++ sized(name.bytes)))
+  val offered = if protocols.isEmpty then Vector.empty[byte]()
+  else extension(16, sized(protocols.flatMap(p -> Vector(byte(p.byteLength)) ++ p.bytes)))
+  val extensions = named ++ offered
+    ++ extension(10, sized(two(0x001d) ++ two(0x0017)))
+    ++ extension(11, [byte(1), byte(0)])
+    ++ extension(13, sized(two(0x0403) ++ two(0x0503) ++ two(0x0804) ++ two(0x0401)))
+  val random = Vector.fill(32, byte(7))
+  val body = two(0x0303) ++ random ++ [byte(0)]
+    ++ sized(two(0xc02b) ++ two(0xc02c) ++ two(0xcca9) ++ two(0xc02f)) ++ [byte(1), byte(0)] ++ sized(extensions)
+  val message = Vector(byte(1), byte(0)) ++ sized(body)
+  Vector(byte(22)) ++ two(0x0301) ++ sized(message)
+
+private numberAt(bytes: Vector[byte], at: int, size: int) -> int =
+  (at ..< at + size).foldLeft(0, (n, i) -> n * 256 + int(bytes(i)))
+
+private readExactly(tcp: TcpStream, n: int) -> Result[Vector[byte], string]
+  var all = Vector.empty[byte]()
+  while all.length < n
+    val more = tcp.read(n - all.length).mapErr(e -> e.message)?
+    if more.length == 0 then return Err("the connection ended")
+    all = all ++ more.toVector
+  Ok(all)
+
+// The protocol a ServerHello's `body` chooses.
+private protocolIn(body: Vector[byte]) -> Option[string]
+  val session = int(body(34))
+  var at = 35 + session + 3
+  if at >= body.length then return None
+  at += 2
+  while at < body.length
+    val size = numberAt(body, at + 2, 2)
+    if numberAt(body, at, 2) == 16 then
+      return Some(string.fromUtf8Lossy(body.slice(at + 7, at + 4 + size).toArray()))
+    at += 4 + size
+  None
+
+// What the server at `port` presents to a client asking for `name` and offering `protocols`, or why
+// nothing, `alert 112` where it refuses the name.
+presentedAt(port: int, name: string, protocols: Vector[string] = ["http/1.1"]) -> Result[Presented, string]
+  val tcp = TcpStream.connect("127.0.0.1", port).mapErr(e -> e.message)?
+  defer _ = tcp.close()
+  tcp.setTimeout(seconds(10)).mapErr(e -> e.message)?
+  tcp.write(helloFor(name, protocols).toArray()).mapErr(e -> e.message)?
+  var messages = Vector.empty[byte]()
+  var protocol: Option[string] = None
+  while true
+    val head = readExactly(tcp, 5)?
+    val record = readExactly(tcp, numberAt(head, 3, 2))?
+    if int(head(0)) == 21 then return Err(s"alert ${record(1)}")
+    messages = messages ++ record
+    while messages.length >= 4 && messages.length >= 4 + numberAt(messages, 1, 3)
+      val end = 4 + numberAt(messages, 1, 3)
+      val body = messages.slice(4, end)
+      int(messages(0)) match
+        2 -> protocol = protocolIn(body)
+        11 ->
+          val leaf = body.slice(6, 6 + numberAt(body, 3, 3))
+          return certificateFromDer(leaf).map(c -> Presented(c, protocol)).mapErr(e -> e.message)
+        _ -> ()
+      messages = messages.slice(end, messages.length)
+  Err("no certificate came")

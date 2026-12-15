@@ -39,7 +39,7 @@ private kindOf(r: Response) -> string =
 
 @test("the authority takes a nonce once, and refuses a wrong url, a wrong key and a key named the wrong way")
 authorityRefuses()
-  val a = FakeAuthority(Plan(terms = false), "http://127.0.0.1:1", _ -> None)
+  val a = FakeAuthority(Plan(terms = false), () -> "http://127.0.0.1:1", _ -> None)
   defer a.stop()
   val key = generatePrivateKey(EcP256Key)
   val at = a.url + "/account"

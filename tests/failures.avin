@@ -233,7 +233,7 @@ insecureUrls()
     elif p == "/directory" && n == 3 then Some(Response.json(200, directory))
     else None
   val tls = TlsServer.of(root, key.toPem()).ok.get
-  val authority = FakeAuthority(Plan(intercept = intercept), site.url, site.certificates(), Some(tls))
+  val authority = FakeAuthority(Plan(intercept = intercept), () -> site.url, site.certificates(), Some(tls))
   defer authority.stop()
   val client = AcmeClient(
     Authority(authority.directory),

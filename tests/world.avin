@@ -1,0 +1,103 @@
+module tests
+
+// What the tests of automatic certificates share: a storage in a directory of their own, a clock they move
+// by hand, and an authority that looks for challenges where an instance of the program really serves.
+import avin.fs
+import avin.net.TcpServer
+import avin.net.http.Response
+import avin.threads.{Atomic, sleep}
+import avin.time.{Duration, Instant, millis, monotonic, now, seconds}
+
+import dev.turbineserver.acme.{
+  AcmeClient, Authority, AutoCertificates, CertificateEvent, CertificateStorage, ChallengeKind, DirectoryStorage,
+  TlsAlpn01
+}
+
+import dev.turbineserver.turbine.{RouteTable, get, router}
+
+// A page to serve.
+table() -> RouteTable
+  val site = router
+    get("/", () -> "hello")
+  site.compile().ok.get
+
+// Waits until `what` holds, and fails where it does not for ten seconds.
+eventually(what: () -> bool)
+  val until = monotonic() + seconds(10)
+  while !what()
+    if monotonic() > until then fail("what was waited for did not come")
+    sleep(millis(5))
+
+class World(plan: Plan = Plan()): Sendable
+  private val temp: string = fs.createTempDir("acme-tests").ok.get
+  val dir: string = temp + "/certificates"
+  private val time = Atomic(now())
+  private val tlsPort = Atomic(0)
+  private val httpPort = Atomic(0)
+  private val told = Atomic(Vector.empty[CertificateEvent]())
+  val authority: FakeAuthority = authorityOf(plan, time, tlsPort, httpPort)
+
+  // The time the certificates and the authority go by.
+  at() -> Instant = time.load()
+
+  pass(d: Duration) = _ = time.update(t -> t + d)
+
+  // An instance of the program: one more on the same storage each time.
+  certificates(
+      names: Vector[string] = ["localhost"],
+      kinds: Vector[ChallengeKind] = [TlsAlpn01],
+      storage: CertificateStorage = DirectoryStorage(dir),
+      url: string = authority.directory,
+      agreesToTerms: bool = true
+  ) -> AutoCertificates
+    val clock = time
+    val seen = told
+    AutoCertificates(
+      names,
+      "admin@example.com",
+      storage,
+      agreesToTerms,
+      authority = Authority(url),
+      kinds = kinds,
+      onEvent = e -> _ = seen.update(all -> all :+ e),
+      clientOf = (a, k) -> AcmeClient(a, k, timeLimit = seconds(20), pollInterval = millis(10)),
+      interval = millis(20),
+      startDelay = seconds(30),
+      clock = () -> clock.load()
+    )
+
+  // Serves `certificates` where the authority looks from now on.
+  serve(certificates: AutoCertificates) -> TcpServer
+    val server = certificates.serve(table(), "127.0.0.1", 0).ok.get
+    tlsPort.store(server.port())
+    server
+
+  // Has the authority ask for pages at `port`.
+  pagesAt(port: int) = httpPort.store(port)
+
+  events() -> Vector[CertificateEvent] = told.load()
+
+  orders() -> int = authority.count("POST /order")
+
+  // Every file under the storage, by its path in it.
+  files() -> Vector[string] = filesUnder(dir).map(f -> f.stripPrefix(dir + "/"))
+
+  // The one file of the storage whose path has `part` in it.
+  file(part: string) -> string = dir + "/" + files().find(f -> f.contains(part)).get
+
+  has(part: string) -> bool = files().exists(f -> f.contains(part))
+
+  stop()
+    authority.stop()
+    _ = fs.removeDirAll(temp)
+
+private filesUnder(dir: string) -> Vector[string] = fs.list(dir).ok.getOrElse(Vector()).flatMap(e ->
+  if fs.isDir(e.path) then filesUnder(e.path) else [e.path])
+
+private authorityOf(plan: Plan, time: Atomic[Instant], tlsPort: Atomic[int], httpPort: Atomic[int]) -> FakeAuthority =
+  FakeAuthority(
+    plan with {clock = () -> time.load()},
+    () -> s"http://127.0.0.1:${httpPort.load()}",
+    name -> presentedAt(tlsPort.load(), name, ["acme-tls/1"]).ok.filter(p -> p.protocol == Some("acme-tls/1")).map(p ->
+      p.certificate.toPem())
+  )

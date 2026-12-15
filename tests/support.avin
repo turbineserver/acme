@@ -55,6 +55,8 @@ private pagesOf(showing: Mutex[Showing]) -> http.Handler = r ->
     Some(c) -> Response.text(200, c.keyAuthorization)
     None -> Response.text(404, "nothing here")
 
+private pagesFrom(url: string) -> @sendable () -> string = () -> url
+
 // An authority that follows `plan`, a site, and a client of the one.
 class Bench(
     plan: Plan = Plan(),
@@ -66,7 +68,8 @@ class Bench(
     val accountKey: PrivateKey = generatePrivateKey(EcP256Key)
 )
   val site = Site(kinds, broken)
-  val authority = FakeAuthority(plan, site.url, site.certificates())
+  private val pages = site.url
+  val authority = FakeAuthority(plan, pagesFrom(pages), site.certificates())
   val client = AcmeClient(
     Authority(authority.directory),
     accountKey,

@@ -6,6 +6,9 @@ module dev.turbineserver.acme
 import avin.crypto.PrivateKey
 import avin.crypto.x509.{Certificate, X509Error, acmeIdentifier, selfSigned}
 
+// Where the pages of `http-01` challenges are asked for, each by its token.
+private val ChallengePath = "/.well-known/acme-challenge/"
+
 // A way an authority checks that whoever asks for a name controls it.
 data ChallengeKind
   // The authority asks the name for a page, over plain HTTP on port 80 (RFC 8555 § 8.3).
@@ -35,7 +38,7 @@ data Challenge(kind: ChallengeKind, name: string, token: string, keyAuthorizatio
 
 impl Challenge
   // The path an `http-01` challenge is asked for at, `/.well-known/acme-challenge/` and the token.
-  path -> string = "/.well-known/acme-challenge/" + token
+  path -> string = ChallengePath + token
 
   // The certificate that answers a `tls-alpn-01` challenge: for the name alone, signed by `key` itself,
   // and holding the key authorization's digest. `key` is any key but the account's; one made for the

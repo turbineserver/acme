@@ -15,6 +15,7 @@ import avin.net.http
 import avin.net.http.{Request, Response, ServerRequest}
 import avin.net.tls.TlsSource
 import avin.threads.Mutex
+import avin.time.{Duration, Instant, now}
 import dev.avinlang.json
 import dev.avinlang.json.{Arr, Bool, Json, Null, Obj, Str}
 
@@ -22,7 +23,8 @@ import dev.avinlang.json.{Arr, Bool, Json, Null, Obj, Str}
 // by its path and how many times that path has been asked for, this time included, and what it answers is
 // sent in place of the authority's own answer. A name of `valid` is already authorized, and one of
 // `refused` found wanting with the problem document beside it. Each decision is seen only after `polls`
-// readings, each answered with `retryAfter`, where there is one, for its `Retry-After`.
+// readings, each answered with `retryAfter`, where there is one, for its `Retry-After`. A certificate is
+// valid for `validFor` from an hour before the time `clock` tells.
 data Plan(
     intercept: @sendable (string, int) -> Option[Response] = (_, _) -> None,
     valid: Vector[string] = Vector.empty[string](),
@@ -32,7 +34,9 @@ data Plan(
     retryAfter: Option[string] = None,
     terms: bool = true,
     otherKey: bool = false,
-    otherNames: Option[Vector[string]] = None
+    otherNames: Option[Vector[string]] = None,
+    validFor: Duration = 90.days,
+    clock: @sendable () -> Instant = now
 )
 
 data Member(jwk: Json, contact: Option[Json], agreed: bool, status: string)
@@ -103,10 +107,10 @@ data Signed(payload: string, jwk: Json, account: Option[int])
 // certificates of TLS-ALPN-01 ones by `presented`.
 class FakeAuthority(
     plan: Plan,
-    site: string,
+    site: @sendable () -> string,
     presented: @sendable (string) -> Option[string],
     tls: Option[TlsSource] = None
-)
+): Sendable
   val books = Mutex(Books())
   private val scheme = if tls.isDefined then "https" else "http"
   private val server: TcpServer =
@@ -127,7 +131,7 @@ class FakeAuthority(
 
 private handlerOf(
     plan: Plan,
-    site: string,
+    site: @sendable () -> string,
     presented: @sendable (string) -> Option[string],
     books: Mutex[Books],
     scheme: string
@@ -162,7 +166,13 @@ private handlerOf(
                 Err(response) -> response
                 Ok(asked) ->
                   val key = if plan.otherKey then generatePrivateKey(EcP256Key).publicKey else asked.key
-                  val leaf = certify(root, plan.otherNames.getOrElse(asked.names), key).toPem()
+                  val leaf = certify(
+                    root,
+                    plan.otherNames.getOrElse(asked.names),
+                    key,
+                    plan.validFor,
+                    plan.clock() - 1.hours
+                  ).toPem()
                   val left = plan.polls
                   books.with(b ->
                     val order = b.orders(id) with {finalized = true, left = left, chain = leaf + rootPem}
@@ -327,13 +337,13 @@ private lookAt(
     signed: Signed,
     plan: Plan,
     books: Mutex[Books],
-    site: string,
+    site: @sendable () -> string,
     presented: @sendable (string) -> Option[string]
 ) -> Response
   if signed.payload != "{}" then return malformed("a challenge is answered with an empty object")
   val a = books.with(b -> b.authorizations(id))
   val expected = a.token + "." + thumbprintOf(signed.jwk)
-  val seen = if kind == "http-01" then pageHolds(site, a.name, a.token, expected)
+  val seen = if kind == "http-01" then pageHolds(site(), a.name, a.token, expected)
   else certificateHolds(presented(a.name), a.name, expected)
   val refused = plan.refused.find(r -> r.0 == a.name).map(r -> json.parse(r.1).ok.get)
   val error = refused.orElse(seen.err.map(e ->

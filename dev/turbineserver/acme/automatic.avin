@@ -1,0 +1,483 @@
+module dev.turbineserver.acme
+
+// Certificates that keep themselves: obtained for the names a server has, kept in a storage the instances
+// of the program share, presented to the clients that ask for them, and renewed while the server runs.
+
+import avin.crypto.{EcP256Key, PrivateKey, generatePrivateKey}
+import avin.crypto.x509.{DnsName, InvalidName, certificateRequest, selfSigned}
+import avin.io.IoError
+import avin.net.{TcpServer, Url}
+import avin.net.http
+import avin.net.http.{Handler, Response, ServerRequest}
+import avin.net.tls.{ClientHello, Present, Refuse, TlsChoice, TlsServer, TlsSource}
+import avin.random.Random
+import avin.threads.{Atomic, Channel, Semaphore, scope, sleep, spawn}
+import avin.time.{Duration, Instant, hours, minutes, now, seconds}
+import dev.turbineserver.turbine.{Resource, RouteTable, Service, resource}
+
+// The protocol a client making a `tls-alpn-01` challenge offers, and nothing else.
+private val ChallengeProtocol = "acme-tls/1"
+
+// How much of a certificate's lifetime is left when another is asked for: about a third, drawn between
+// these for each certificate an instance takes up, so that neither the certificates of a program nor the
+// instances sharing one all ask at once.
+private val LeastLeft = 0.30
+private val MostLeft = 0.36
+
+// How many certificates one instance asks for at a time.
+private val AtOnce = 4
+
+// How far ahead of this machine's clock another's may be for what it wrote of a failure to be believed.
+private val ClockSkew = hours(1)
+
+// One name and what is known of its certificate. `unsaved` says that the storage does not have the one
+// presented; `reported` is each damaged text told of, by its key, so that it is told of once.
+private class Site(val name: string): Sendable
+  val serving = Atomic[Option[Serving]](None)
+  val unsaved = Atomic(false)
+  val failure = Atomic[Option[CertificateFailure]](None)
+  val storageProblem = Atomic[Option[string]](None)
+  // Whether the storage failed in the visit under way.
+  val troubled = Atomic(false)
+  val reported = Atomic(Vector.empty[(string, string)]())
+  // The server that answers the challenge last shown, by its key authorization.
+  val answering = Atomic[Option[(string, TlsServer)]](None)
+
+// Why an attempt gave no certificate: the authority's client says so, or the storage.
+private data Trouble
+  Declined(error: AcmeError)
+  Unkept(reason: string)
+
+// The certificates of `names`, one for each name, obtained from `authority` and renewed for as long as the
+// service runs. It is a `Service` for turbine's lifecycle, which starts and stops the work, and the
+// `TlsSource` the server presents them from:
+//
+//     val certificates = AutoCertificates(["example.com"], "admin@example.com", DirectoryStorage(dir), agreesToTerms = true)
+//     lifecycle([certificates]).run(() -> certificates.serve(table))
+//
+// `contact` is where the authority may write to, an email address or a URL, or nothing where it is empty.
+// `agreesToTerms` says that whoever runs the program has read the authority's terms of service and agrees
+// to them; where it is false and the authority has terms, no account is made and no certificate comes.
+//
+// `kinds` are the challenges it may answer, the one it prefers first. `TlsAlpn01` needs this server on
+// port 443 of every name; `Http01` needs `redirects` or a handler of `answering` on port 80. What is shown
+// is in the storage, so whichever instance the authority reaches answers.
+//
+// A handshake for a name with no certificate, or for none, goes to `fallback`, another source of
+// certificates, and is refused where there is none. `onEvent` is given what happens, on the thread it happens
+// on; unless given it is logged. `clientOf` makes the client of the authority, so as to give it a proxy, a
+// trusted root or a time limit.
+//
+// Every `interval` each certificate is looked at: one another instance stored is taken up, and one with
+// about a third of its lifetime left is renewed. After a failed attempt the next waits `firstRetry`, then
+// twice as long each time up to `longestRetry`, up to a quarter more at random, and as long as the
+// authority says where that is longer. The first attempt waits for the server to listen: until `serve`
+// or `listening` says so, or `startDelay` has passed. `clock` tells the time that certificates and failures are
+// held against.
+//
+// No names, a name an authority gives no certificate for without a DNS-01 challenge or at all, no kinds, and
+// a duration that is not positive trap.
+class AutoCertificates(
+    names: Vector[string],
+    contact: string,
+    storage: CertificateStorage,
+    agreesToTerms: bool,
+    val authority: Authority = LetsEncrypt,
+    val kinds: Vector[ChallengeKind] = [TlsAlpn01],
+    fallback: Option[TlsSource] = None,
+    onEvent: @sendable (CertificateEvent) -> unit = logEvent,
+    clientOf: @sendable (Authority, PrivateKey) -> AcmeClient = (authority, key) -> AcmeClient(authority, key),
+    interval: Duration = minutes(1),
+    firstRetry: Duration = minutes(5),
+    longestRetry: Duration = hours(6),
+    startDelay: Duration = seconds(10),
+    clock: @sendable () -> Instant = now
+): Service, TlsSource
+  for limit in [interval, firstRetry, longestRetry, startDelay]
+    if limit <= Duration.Zero then fail(s"automatic certificates with a wait of $limit: it is more than zero")
+  if kinds.isEmpty then fail("automatic certificates that answer no kind of challenge: they answer at least one")
+
+  // The names, each once, in ASCII and lower case.
+  val hosts: Vector[string] = hostsOf(names)
+
+  private val sites: Vector[Site] = hosts.map(h -> Site(h))
+  private val keys = StorageKeys(authority)
+  private val contacts: Vector[string] = if contact.isEmpty then Vector()
+  elif contact.contains(":") then [contact]
+  else ["mailto:" + contact]
+  private val permits = Semaphore(AtOnce)
+  private val started = Atomic(false)
+  private val heard = Channel[unit](1)
+  private val stopping = Channel[unit](1)
+  private val stopped = Channel[unit](1)
+  // What a source must have for its settings where it has no certificate; no handshake is presented it.
+  private lazy val unnamed: TlsServer = placeholder()
+
+  // -- the service ------------------------------------------------------------------------------------------
+
+  override name -> string = "certificates"
+
+  // Takes up the certificates in the storage and starts keeping them, without asking the authority
+  // anything, so that a certificate that is there is presented whether or not the authority can be reached.
+  // `Err` is a storage that does not open, or a second start.
+  override start() -> Result[unit, string]
+    if !started.compareAndSet(false, true) then return Err("the certificates are started once")
+    storage.open()?
+    for site in sites
+      if refresh(site) then _ = isDue(site)
+    _ = spawn(() ->
+      scope(s ->
+        for site in sites do s.spawn(() -> watch(site))
+        _ = stopping.receive()
+        s.cancel())
+      stopped.close())
+    Ok(())
+
+  // Stops keeping the certificates: an order under way is given up and what was shown for it withdrawn. The
+  // certificates go on being presented.
+  override stop() -> Result[unit, string]
+    if started.load() && !stopping.isClosed()
+      stopping.close()
+      _ = stopped.receive()
+    Ok(())
+
+  // Serves `table` by https with these certificates, on every address unless `host` is another, and says
+  // that the server listens: what a lifecycle's `run` is given. A server with other settings is started with
+  // `tls = Some(certificates)`, then `listening()`.
+  serve(table: RouteTable, host: string = "0.0.0.0", port: int = 443) -> Result[TcpServer, IoError]
+    val server = table.serve(host, port, tls = Some(self))?
+    listening()
+    Ok(server)
+
+  // Says that the server that presents the certificates listens, so that the authority may be asked for
+  // the first ones.
+  listening() = heard.close()
+
+  // -- what a handshake is presented -------------------------------------------------------------------------
+
+  // The fallback's own settings, or some that no handshake is presented.
+  override current -> TlsServer = fallback match
+    Some(source) -> source.current
+    None -> unnamed
+
+  override choose(hello: ClientHello) -> TlsChoice
+    val site = hello.serverName.flatMap(n -> siteOf(n))
+    val server = if hello.offersOnly(ChallengeProtocol) then site.flatMap(s -> challengeServer(s))
+    else site.flatMap(s -> s.serving.load()).map(s -> s.server)
+    server match
+      Some(found) -> Present(found)
+      None -> fallback match
+        Some(source) -> source.choose(hello)
+        None -> Refuse
+
+  private siteOf(host: string) -> Option[Site] = sites.find(s -> s.name == host)
+
+  // The challenge being shown for `site`, by this instance or another.
+  private shownFor(site: Site) -> Option[Challenge] =
+    storage.read(keys.challenge(site.name)).ok.flatMap(text -> text).flatMap(text -> challengeIn(text, site.name))
+
+  // The server that answers the `tls-alpn-01` challenge being shown for `site`.
+  private challengeServer(site: Site) -> Option[TlsServer]
+    val challenge = shownFor(site) match
+      Some(c) if c.kind == TlsAlpn01 -> c
+      _ -> return None
+    if site.answering.load() is Some((shown, server)) && shown == challenge.keyAuthorization then return Some(server)
+    // The key is for this certificate alone, so each instance has one of its own and none is kept.
+    val key = generatePrivateKey(EcP256Key)
+    val made = challenge.certificate(key).ok.flatMap(c -> TlsServer.of(c.toPem(), key.toPem()).ok)
+    made.map(server ->
+      val offering = server.offer([ChallengeProtocol])
+      site.answering.store(Some((challenge.keyAuthorization, offering)))
+      offering)
+
+  // -- port 80 ------------------------------------------------------------------------------------------------
+
+  // A handler that answers `http-01` challenges and gives every other request to `next`. A path under
+  // `/.well-known/acme-challenge/` is never `next`'s: one that is no challenge being shown is `404`.
+  answering(next: Handler) -> Handler = request ->
+    if request.path.startsWith(ChallengePath) then challengePage(request) else next(request)
+
+  private challengePage(request: ServerRequest) -> Response =
+    hostOf(request).flatMap(h -> siteOf(h)).flatMap(s -> shownFor(s)) match
+      Some(c) if c.kind == Http01 && c.path == request.path -> Response.text(200, c.keyAuthorization)
+      _ -> Response.text(404, "Not Found")
+
+  // A handler that sends every request to the same name, path and query by https, with `308`, which keeps
+  // the method and the body. A request for a host that is none of the names is sent nowhere: it is `421`. The
+  // address has `httpsPort` where that is not 443.
+  redirecting(httpsPort: int = 443) -> Handler = request ->
+    val target = request.target
+    // A target may be a whole URL, whose host is then the one that counts.
+    val (host, rest) = if target.startsWith("/") then (hostOf(request), target)
+    else Url.parse(target) match
+      Ok(url) ->
+        val query = url.query.map(q -> "?" + q).getOrElse("")
+        (url.host.map(h -> h.toLower.stripSuffix(".")), (if url.path.isEmpty then "/" else url.path) + query)
+      Err(_) -> (None, "/")
+    host.flatMap(h -> siteOf(h)) match
+      Some(site) ->
+        val port = if httpsPort == 443 then "" else s":$httpsPort"
+        Response.empty(308).withHeader("Location", s"https://${site.name}$port$rest")
+      None -> Response.text(421, "Misdirected Request")
+
+  // The server for port 80, as a service for the lifecycle: it answers `http-01` challenges and sends
+  // everything else to https, as `answering` and `redirecting` do.
+  redirects(host: string = "0.0.0.0", port: int = 80, httpsPort: int = 443) -> Resource[TcpServer]
+    val handler = answering(redirecting(httpsPort))
+    resource(
+      "https redirects",
+      () -> http.serve(host, port, handler).mapErr(e -> e.message),
+      server ->
+        server.stop()
+        Ok(())
+    )
+
+  // -- how they stand -----------------------------------------------------------------------------------------
+
+  // How the certificate of each name stands now, in the order of `hosts`.
+  status() -> Vector[CertificateStatus] = sites.map(s ->
+    val held = s.serving.load()
+    CertificateStatus(
+      s.name,
+      held.map(h -> h.leaf.notBefore),
+      held.map(h -> h.leaf.notAfter),
+      held.map(h -> h.renewAt),
+      s.failure.load(),
+      s.storageProblem.load()
+    ))
+
+  // Whether every name has a certificate that is valid now.
+  allValid() -> bool
+    val at = clock()
+    status().forall(s -> s.isValid(at))
+
+  // -- keeping them ------------------------------------------------------------------------------------------
+
+  // Looks at every certificate now, one after another, as is done every `interval` while the service runs:
+  // takes up what another instance stored, and asks for those that are due. It waits for what it asks for.
+  // One whose last attempt failed is not asked for before its time.
+  check()
+    for site in sites do visit(site)
+
+  private watch(site: Site)
+    if isDue(site) then _ = heard.receive(startDelay)
+    while true
+      visit(site)
+      sleep(interval)
+
+  // A visit in which the storage did all it was asked ends the problem it had.
+  private visit(site: Site)
+    site.troubled.store(false)
+    defer
+      if !site.troubled.load() then site.storageProblem.store(None)
+    if !refresh(site) || !(site.unsaved.load() || isDue(site)) then return
+    storage.lock(keys.certificate(site.name)) match
+      Err(reason) -> storageFailed(site, reason)
+      Ok(lock) ->
+        defer _ = lock.close()
+        // Whoever had the lock may have stored a certificate, or failed to get one.
+        if !refresh(site) then return
+        if site.unsaved.load() then save(site)
+        elif isDue(site) then permits.withPermit(() -> attempt(site))
+
+  // Takes up what the storage has for `site`; answers whether the storage could say.
+  private refresh(site: Site) -> bool
+    val key = keys.certificate(site.name)
+    storage.read(key) match
+      Err(reason) ->
+        storageFailed(site, reason)
+        false
+      Ok(text) ->
+        text match
+          Some(t) if !site.serving.load().exists(s -> s.text == t) -> takeUp(site, key, t)
+          _ -> ()
+        true
+
+  // Presents the certificate `text` keeps for `site`, unless the one presented is newer.
+  private takeUp(site: Site, key: string, text: string) = servingIn(text, site.name, share()) match
+    Ok(found) ->
+      if site.serving.load().forall(s -> s.leaf.notBefore <= found.leaf.notBefore)
+        site.serving.store(Some(found))
+        site.unsaved.store(false)
+        if clock() < found.renewAt then site.failure.store(None)
+        onEvent(PickedUp(site.name, found.leaf.notAfter))
+    Err(reason) ->
+      damaged(site, key, text, reason)
+      if site.serving.load().isDefined then site.unsaved.store(true)
+
+  // Whether a certificate is to be asked for: there is none or it is near its end, and no failure has the
+  // next attempt wait.
+  private isDue(site: Site) -> bool
+    val at = clock()
+    if site.serving.load().exists(s -> at < s.renewAt) then return false
+    val key = keys.failure(site.name)
+    val stored = storage.read(key) match
+      Ok(Some(text)) -> failureIn(text) match
+        Ok(f) -> Some(f)
+        Err(reason) ->
+          damaged(site, key, text, reason)
+          None
+      Ok(None) -> None
+      Err(reason) ->
+        storageFailed(site, reason)
+        return false
+    if stored is Some(f) && site.failure.load().forall(known -> known.failedAt < f.failedAt) then
+      site.failure.store(Some(f))
+    // One that failed in a time yet to come was written by a clock that was wrong.
+    site.failure.load().forall(f -> f.failedAt > at + ClockSkew || f.retryAt <= at)
+
+  // Asks the authority for a certificate for `site`, whose lock the caller holds.
+  private attempt(site: Site)
+    val began = clock()
+    val attempts = site.failure.load().map(f -> f.attempts).getOrElse(0) +| 1
+    // Written first, so that an attempt the program does not live to finish is one that failed, and a
+    // program that ends again and again asks no more often than one that runs.
+    val unfinished =
+      CertificateFailure("the attempt was not finished", attempts, began, after(began, backoff(attempts)))
+    val key = keys.failure(site.name)
+    storage.write(key, failureText(unfinished)) match
+      Err(reason) -> return storageFailed(site, reason)
+      Ok(_) -> ()
+    issued(site) match
+      Ok(made) ->
+        site.serving.store(Some(made))
+        site.unsaved.store(true)
+        save(site)
+        onEvent(Obtained(site.name, made.leaf.notAfter))
+        if clock() >= made.renewAt then
+          failed(site, attempts, "the certificate obtained is already near its end: the clock here may be wrong", None)
+      Err(Declined(error)) -> failed(site, attempts, said(error), Some(error))
+      Err(Unkept(reason)) ->
+        storageFailed(site, reason)
+        failed(site, attempts, s"the certificate storage failed: $reason", None)
+
+  // Records that the attempt numbered `attempts` failed, and when the next is.
+  private failed(site: Site, attempts: int, reason: string, error: Option[AcmeError])
+    val at = clock()
+    val asked = error match
+      Some(RateLimited(_, Some(wait))) -> wait
+      Some(Refused(_, Some(wait))) -> wait
+      _ -> Duration.Zero
+    val own = backoff(attempts)
+    val failure = CertificateFailure(reason, attempts, at, after(at, if asked > own then asked else own))
+    site.failure.store(Some(failure))
+    storage.write(keys.failure(site.name), failureText(failure)) match
+      Err(why) -> storageFailed(site, why)
+      Ok(_) -> ()
+    onEvent(Failed(site.name, failure, error))
+
+  // Stores the certificate being presented for `site`, whose lock the caller holds. Where the storage
+  // does not take it, it is stored at a later look.
+  private save(site: Site) = site.serving.load() match
+    None -> site.unsaved.store(false)
+    Some(held) -> storage.write(keys.certificate(site.name), held.text) match
+      Err(reason) -> storageFailed(site, reason)
+      Ok(_) ->
+        site.unsaved.store(false)
+        if clock() < held.renewAt
+          site.failure.store(None)
+          // Left behind, it would only have the next failure count as one more.
+          _ = storage.remove(keys.failure(site.name))
+
+  // A new certificate for `site`, with a key of its own.
+  private issued(site: Site) -> Result[Serving, Trouble]
+    val key = generatePrivateKey(EcP256Key)
+    val shown = StoredChallenges(storage, keys, kinds)
+    val (client, account) = accountFor(None)?
+    val chain = client.obtain(account, key, [site.name], shown) match
+      Ok(chain) -> chain
+      // An authority that has forgotten the account is asked to make it again, once.
+      Err(Refused(problem, _)) if problem.isAcme("accountDoesNotExist") ->
+        val (again, remade) = accountFor(Some(account.url))?
+        again.obtain(remade, key, [site.name], shown).mapErr(e -> Declined(e))?
+      Err(e) -> return Err(Declined(e))
+    servingIn(certificateText(chain, key), site.name, share()).mapErr(reason -> Declined(WrongCertificate(reason)))
+
+  // The account in the storage, and a client for it; it is made where there is none, or where its URL is
+  // `forgotten`.
+  private accountFor(forgotten: Option[string]) -> Result[(AcmeClient, Account), Trouble]
+    val lock = storage.lock(keys.account).mapErr(r -> Unkept(r))?
+    defer _ = lock.close()
+    val stored = storage.read(keys.account).mapErr(r -> Unkept(r))? match
+      Some(text) -> accountIn(text) match
+        Ok(account) -> Some(account)
+        Err(reason) ->
+          for site in sites.take(1) do damaged(site, keys.account, text, reason)
+          None
+      None -> None
+    val key = stored.map(s -> s.key).getOrElse(generatePrivateKey(EcP256Key))
+    val client = clientOf(authority, key)
+    stored.flatMap(s -> s.url).filter(u -> Some(u) != forgotten) match
+      Some(url) -> Ok((client, Account(url, contacts)))
+      None ->
+        // The key is kept before the authority hears of it, so no account is made and then lost.
+        if stored.isEmpty then
+          storage.write(keys.account, StoredAccount(key, None).toText()).mapErr(r -> Unkept(r))?
+        val account = client.register(contacts, agreesToTerms).mapErr(e -> Declined(e))?
+        storage.write(keys.account, StoredAccount(key, Some(account.url)).toText()).mapErr(r -> Unkept(r))?
+        Ok((client, account))
+
+  // How long to wait after attempt number `attempts` has failed.
+  private backoff(attempts: int) -> Duration
+    var wait = firstRetry
+    for _ in 1 ..< attempts
+      if wait >= longestRetry then return spread(longestRetry)
+      wait = wait.addOption(wait).getOrElse(longestRetry)
+    spread(if wait > longestRetry then longestRetry else wait)
+
+  private after(at: Instant, wait: Duration) -> Instant = at.addOption(wait).getOrElse(at + longestRetry)
+
+  private storageFailed(site: Site, reason: string)
+    site.troubled.store(true)
+    if site.storageProblem.swap(Some(reason)) != Some(reason) then onEvent(StorageFailed(site.name, reason))
+
+  private damaged(site: Site, key: string, text: string, reason: string)
+    if !site.reported.load().contains((key, text))
+      site.reported.update(all -> all.filter(r -> r.0 != key) :+ (key, text))
+      onEvent(Damaged(site.name, key, reason))
+
+// Shows challenges by putting them in `storage`, where every instance looks for them.
+private class StoredChallenges(
+    storage: CertificateStorage,
+    keys: StorageKeys,
+    val kinds: Vector[ChallengeKind]
+): ChallengeResponder
+  override present(challenge: Challenge) -> Result[unit, string] =
+    storage.write(keys.challenge(challenge.name), challengeText(challenge))
+
+  // One that stays behind answers nobody's question, and the next for its name takes its place.
+  override withdraw(challenge: Challenge) = _ = storage.remove(keys.challenge(challenge.name))
+
+// The share of a certificate's lifetime that is left when it is renewed.
+private share() -> real = Random.between(LeastLeft, MostLeft)
+
+// `wait` and up to a quarter more.
+private spread(wait: Duration) -> Duration = wait.addOption(
+  Duration(Random.nextLong(wait.micros / 4 + 1))
+).getOrElse(wait)
+
+// What `error` says, with what caused it.
+private said(error: AcmeError) -> string = error.cause match
+  Some(cause) -> s"${error.message}: ${cause.message}"
+  None -> error.message
+
+// The host a request is for, in lower case, without its port and without a trailing dot.
+private hostOf(request: ServerRequest) -> Option[string] = request.header("Host").map(h ->
+  val at = h.indexOf(":")
+  (if at < 0 then h else h.slice(0, at)).toLower.stripSuffix("."))
+
+// `names` as certificates write them, each once. What cannot be one traps.
+private hostsOf(names: Vector[string]) -> Vector[string]
+  for name in names
+    if name.startsWith("*") then fail(s"an automatic certificate for `$name`: a wildcard needs a DNS-01 challenge")
+  if names.isEmpty then fail("automatic certificates for no names: they are for at least one")
+  certificateRequest(generatePrivateKey(EcP256Key), names) match
+    Ok(request) -> request.names.map(n -> n match
+      DnsName(text) -> text
+      other -> fail(s"an automatic certificate for `$other`: it is not a DNS name"))
+    Err(InvalidName(name, reason)) -> fail(s"an automatic certificate for `$name`: $reason")
+    Err(e) -> fail(s"automatic certificates: ${e.message}")
+
+private placeholder() -> TlsServer
+  val key = generatePrivateKey(EcP256Key)
+  TlsServer(selfSigned(key, ["nothing.invalid"]).ok.get.toPem(), key.toPem())

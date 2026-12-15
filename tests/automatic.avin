@@ -1,0 +1,294 @@
+module tests
+
+// Automatic certificates as a server lives with them: the first one, the next start, the other instances,
+// the renewal, and the stop.
+import avin.crypto.{EcP256Key, generatePrivateKey}
+import avin.crypto.x509.selfSigned
+import avin.fs
+import avin.net.TcpServer
+import avin.net.http
+import avin.net.http.{Request, Response}
+import avin.net.tls.{TlsClient, TlsServer, TlsStream}
+import avin.threads.{Atomic, sleep, spawn}
+import avin.time.{Duration, days, hours, millis, minutes, monotonic, seconds}
+
+import dev.turbineserver.acme.{
+  AutoCertificates, Authority, CertificateStorage, DirectoryStorage, Http01, Obtained, PickedUp, TlsAlpn01
+}
+
+import dev.turbineserver.turbine.lifecycle
+
+// The serial number of what is presented for `name`, which tells one certificate from another.
+private serialAt(port: int, name: string = "localhost") -> string =
+  presentedAt(port, name).map(p -> p.certificate.serialNumber.toString()).ok.get
+
+@test("a server gets its first certificate once it listens, by a challenge answered in its own handshakes")
+firstCertificate()
+  val w = World()
+  defer w.stop()
+  val certificates = w.certificates(["localhost", "www.localhost"])
+  val life = lifecycle([certificates], signals = [])
+  val listening = Atomic[Option[TcpServer]](None)
+  val ran = spawn(() -> life.run(() ->
+    // The services have started by now, and nothing is asked before the server listens.
+    if w.orders() != 0 then fail("an order before the server listens")
+    val server = w.serve(certificates)
+    listening.store(Some(server))
+    Ok(server)))
+  eventually(() -> certificates.allValid())
+  val port = listening.load().get.port()
+  assertEq(
+    presentedAt(port, "localhost").map(p -> (p.certificate.dnsNames, p.protocol)),
+    Ok((["localhost"], Some("http/1.1")))
+  )
+  assertEq(presentedAt(port, "WWW.localhost").map(p -> p.certificate.dnsNames), Ok(["www.localhost"]))
+  assertEq(w.orders(), 2)
+  assertEq(w.authority.members().length, 1)
+  assertEq(w.authority.members()(0).contact.map(c -> c.render), Some("[\"mailto:admin@example.com\"]"))
+  life.requestStop()
+  assert(ran.join().ok.get.stopFailures.isEmpty)
+  assert(!w.has("/challenges/"))
+  assert(!w.has("/failures/"))
+
+@test("HTTP-01 challenges are answered on port 80 while they are shown, and a page that is none is not found")
+pagesOnPort80()
+  val w = World()
+  defer w.stop()
+  val certificates = w.certificates(kinds = [Http01])
+  val pages = certificates.redirects("127.0.0.1", 0)
+  pages.start().ok.get
+  w.pagesAt(pages.get().port())
+  certificates.check()
+  assert(certificates.allValid())
+  assertEq(w.orders(), 1)
+  val url = s"http://127.0.0.1:${pages.get().port()}/.well-known/acme-challenge/"
+  for path in ["", "anything", "../../../account.json"]
+    assertEq(http.send(Request("GET", url + path, [("Host", "localhost")])).ok.get.status, 404)
+  pages.stop().ok.get
+
+@test("a program started again presents the certificate it has, without asking the authority anything")
+restarted()
+  val w = World()
+  defer w.stop()
+  val first = w.certificates()
+  val server = w.serve(first)
+  first.check()
+  val serial = serialAt(server.port())
+  server.shutdown()
+  val asked = w.authority.log().length
+  val second = w.certificates()
+  second.start().ok.get
+  val again = w.serve(second)
+  defer again.shutdown()
+  assertEq(serialAt(again.port()), serial)
+  second.check()
+  second.stop().ok.get
+  assertEq(w.authority.log().length, asked)
+  assertEq(second.start(), Err("the certificates are started once"))
+
+@test("two instances on one storage make one order, whose challenge the other one answers")
+twoInstances()
+  val w = World()
+  defer w.stop()
+  val a = w.certificates()
+  val b = w.certificates()
+  val serverA = w.serve(a)
+  defer serverA.shutdown()
+  // The authority now reaches `b`, whichever of them asks.
+  val serverB = w.serve(b)
+  defer serverB.shutdown()
+  a.check()
+  assertEq(w.orders(), 1)
+  assertEq(presentedAt(serverB.port(), "localhost").err, Some("alert 112"))
+  b.check()
+  assertEq(serialAt(serverA.port()), serialAt(serverB.port()))
+  assertEq(w.orders(), 1)
+
+@test("instances that start together make one order")
+together()
+  val w = World()
+  defer w.stop()
+  val all = (0 ..< 4).map(_ -> w.certificates()).toVector
+  val servers = all.map(c -> w.serve(c))
+  for c in all do c.start().ok.get
+  eventually(() -> all.forall(c -> c.allValid()))
+  for c in all do c.stop().ok.get
+  assertEq(w.orders(), 1)
+  assertEq(servers.map(s -> serialAt(s.port())).distinct.length, 1)
+  for s in servers do s.shutdown()
+
+// A certificate for `localhost` that a client can be told to trust, put in the storage of `w` in the place of
+// the one there.
+private storeOwn(w: World) -> string
+  val key = generatePrivateKey(EcP256Key)
+  val pem = selfSigned(key, ["localhost"], notBefore = w.at() + 1.minutes - 1.hours).ok.get.toPem()
+  fs.writeText(w.file("/certificates/"), pem + key.toPem()).ok.get
+  pem
+
+@test("a certificate with a third of its life left is renewed, and a connection made before goes on")
+renewed()
+  val w = World()
+  defer w.stop()
+  val certificates = w.certificates()
+  val server = w.serve(certificates)
+  certificates.check()
+  val pem = storeOwn(w)
+  certificates.check()
+  assert(w.events().last is PickedUp(_, _))
+  val old = TlsStream.connect("localhost", server.port(), TlsClient().trust(pem).offer(["http/1.1"])).ok.get
+  old.setTimeout(seconds(10)).ok.get
+  val before = serialAt(server.port())
+  w.pass(55.days)
+  certificates.check()
+  assertEq(w.orders(), 1)
+  w.pass(9.days)
+  certificates.check()
+  assertEq(w.orders(), 2)
+  assertEq(w.events().last, Obtained("localhost", certificates.status()(0).notAfter.get))
+  assert(serialAt(server.port()) != before)
+  old.writeText("GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").ok.get
+  val answer = string.fromUtf8Lossy(old.readAll().ok.get)
+  assert(answer.startsWith("HTTP/1.1 200"))
+  assert(answer.endsWith("hello"))
+  _ = old.close()
+  server.shutdown()
+
+@test("a certificate of six days is renewed on its fifth")
+shortLived()
+  val w = World(Plan(validFor = 6.days))
+  defer w.stop()
+  val certificates = w.certificates()
+  val server = w.serve(certificates)
+  defer server.shutdown()
+  certificates.check()
+  w.pass(90.hours)
+  certificates.check()
+  assertEq(w.orders(), 1)
+  w.pass(12.hours)
+  certificates.check()
+  assertEq(w.orders(), 2)
+  assert(certificates.allValid())
+
+@test("a running instance takes up what another renewed, with no order of its own")
+pickedUp()
+  val w = World()
+  defer w.stop()
+  val a = w.certificates()
+  val b = w.certificates()
+  val server = w.serve(a)
+  defer server.shutdown()
+  a.check()
+  b.check()
+  w.pass(64.days)
+  a.check()
+  b.check()
+  assertEq(w.orders(), 2)
+  assertEq(a.status()(0).notAfter, b.status()(0).notAfter)
+
+@test("a stop during an order ends it, withdraws its challenge and lets the lock go")
+stoppedMidway()
+  val w = World(Plan(polls = 1000000))
+  defer w.stop()
+  val certificates = w.certificates()
+  val server = w.serve(certificates)
+  defer server.shutdown()
+  certificates.start().ok.get
+  eventually(() -> w.authority.log().exists(l -> l.startsWith("POST /challenge/")))
+  assert(w.has("/challenges/"))
+  val from = monotonic()
+  certificates.stop().ok.get
+  assert(monotonic() - from < seconds(5))
+  assert(!w.has("/challenges/"))
+  val lock = fs.tryLock(w.file(".pem.lock")).ok.get
+  assert(lock.isDefined)
+  _ = lock.get.close()
+  // The attempt counts, so a program stopped and started over and over does not order each time.
+  val next = w.certificates()
+  next.check()
+  assertEq(w.orders(), 1)
+  assertEq(next.status()(0).failure.map(f -> (f.reason, f.attempts)), Some(("the attempt was not finished", 1)))
+
+@test("a stop while a response is awaited does not wait for it")
+stoppedWaiting()
+  val w = World(Plan(intercept = (path, _) ->
+    if path == "/order" then
+      sleep(seconds(3))
+    None))
+  defer w.stop()
+  val certificates = w.certificates()
+  val server = w.serve(certificates)
+  defer server.shutdown()
+  certificates.start().ok.get
+  eventually(() -> w.orders() == 1)
+  val from = monotonic()
+  certificates.stop().ok.get
+  assert(monotonic() - from < seconds(2))
+
+@test("a stop before any start, and a second stop, do nothing")
+stoppedIdle()
+  val w = World()
+  defer w.stop()
+  val certificates = w.certificates()
+  certificates.stop().ok.get
+  certificates.start().ok.get
+  certificates.stop().ok.get
+  certificates.stop().ok.get
+  assertEq(w.orders(), 0)
+
+@test("a name it has no certificate for is refused, or goes to the fallback")
+otherNames()
+  val w = World()
+  defer w.stop()
+  val certificates = w.certificates()
+  val server = w.serve(certificates)
+  defer server.shutdown()
+  assertEq(presentedAt(server.port(), "localhost").err, Some("alert 112"))
+  certificates.check()
+  assert(presentedAt(server.port(), "localhost").isOk)
+  for name in ["other.example", ""] do assertEq(presentedAt(server.port(), name).err, Some("alert 112"))
+  for name in ["localhost", "other.example"]
+    assertEq(presentedAt(server.port(), name, ["acme-tls/1"]).err, Some("alert 112"))
+
+  val key = generatePrivateKey(EcP256Key)
+  val usual = TlsServer.of(selfSigned(key, ["usual.example"]).ok.get.toPem(), key.toPem()).ok.get
+  val backed = AutoCertificates(
+    ["localhost"],
+    "",
+    DirectoryStorage(w.dir),
+    agreesToTerms = true,
+    authority = Authority(w.authority.directory),
+    fallback = Some(usual)
+  )
+  backed.check()
+  val second = w.serve(backed)
+  defer second.shutdown()
+  assertEq(presentedAt(second.port(), "localhost").map(p -> p.certificate.dnsNames), Ok(["localhost"]))
+  for name in ["other.example", ""]
+    assertEq(presentedAt(second.port(), name).map(p -> p.certificate.dnsNames), Ok(["usual.example"]))
+
+@test("two authorities on one storage share no account and no certificate")
+apart()
+  val w = World()
+  defer w.stop()
+  val staging = World()
+  defer staging.stop()
+  val issuing = w.certificates()
+  val server = w.serve(issuing)
+  defer server.shutdown()
+  issuing.check()
+  val tried = staging.certificates(storage = DirectoryStorage(w.dir))
+  val other = staging.serve(tried)
+  defer other.shutdown()
+  tried.check()
+  assertEq((w.orders(), staging.orders()), (1, 1))
+  assert(serialAt(server.port()) != serialAt(other.port()))
+  assertEq(w.files().count(f -> f.endsWith("/account.json")), 2)
+
+@test("names are taken as certificates write them, each once")
+hostNames()
+  val w = World()
+  defer w.stop()
+  assertEq(
+    w.certificates(["Bücher.example", "EXAMPLE.com", "example.com"]).hosts,
+    ["xn--bcher-kva.example", "example.com"]
+  )

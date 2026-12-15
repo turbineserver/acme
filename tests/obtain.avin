@@ -139,7 +139,12 @@ privateAuthority()
   defer site.stop()
   val key = generatePrivateKey(EcP256Key)
   val root = selfSigned(key, ["127.0.0.1"]).ok.get.toPem()
-  val authority = FakeAuthority(Plan(), site.url, site.certificates(), Some(TlsServer.of(root, key.toPem()).ok.get))
+  val authority = FakeAuthority(
+    Plan(),
+    () -> site.url,
+    site.certificates(),
+    Some(TlsServer.of(root, key.toPem()).ok.get)
+  )
   defer authority.stop()
   val accountKey = generatePrivateKey(EcP256Key)
   val at = Authority(authority.directory)

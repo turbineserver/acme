@@ -4,6 +4,7 @@ module tests
 // certificate signing request taken to pieces and checked, and a certificate for the key in it.
 import avin.crypto.{EcdsaP256Sha256, PrivateKey, PublicKey, publicKeyFromDer}
 import avin.crypto.x509.{Certificate, certificateFromDer, selfSigned}
+import avin.time.{Duration, Instant}
 
 // One DER element: its tag, what it holds, and all its bytes.
 data Element(tag: int, contents: Vector[byte], whole: Vector[byte])
@@ -57,10 +58,16 @@ readRequest(der: Vector[byte]) -> Result[Asked, string]
   if !names.forall(n -> n.tag == 0x82) then return Err("a name that is no DNS name")
   Ok(Asked(names.map(n -> string.fromUtf8Lossy(n.contents.toArray())), key))
 
-// A certificate for `names` and `key` that `authority` signs: one it signs for itself, with the other
+// A certificate for `names` and `key` that `authority` signs, valid for `validFor` from `notBefore`: one it signs for itself, with the other
 // key in its place and the signature made again.
-certify(authority: PrivateKey, names: Vector[string], key: PublicKey) -> Certificate
-  val own = elements(selfSigned(authority, names).ok.get.toDer())(0).parts
+certify(
+    authority: PrivateKey,
+    names: Vector[string],
+    key: PublicKey,
+    validFor: Duration,
+    notBefore: Instant
+) -> Certificate
+  val own = elements(selfSigned(authority, names, validFor, notBefore).ok.get.toDer())(0).parts
   val body = wrap(0x30, own(0).parts.map(e -> e.whole).updated(6, key.toDer()).flatMap(b -> b))
   val signature = authority.sign(EcdsaP256Sha256, body).ok.get
   certificateFromDer(wrap(0x30, body ++ own(1).whole ++ wrap(0x03, Vector(byte(0)) ++ signature))).ok.get

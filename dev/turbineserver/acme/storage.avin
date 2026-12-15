@@ -1,0 +1,102 @@
+module dev.turbineserver.acme
+
+// Where automatic certificates are kept: the account, each certificate with its key, the challenges
+// being shown and what is known of failures, shared by every instance of a program that is given the
+// same storage.
+
+import avin.fs
+import avin.io
+import avin.io.{Close, IoError}
+
+// Texts kept by key, and locks by key. The instances of a program that share a storage share their
+// certificates: each sees what another has written, and one at a time holds a lock.
+//
+// A key is parts of letters, digits, `.`, `-` and `_` joined by `/`, no part beginning with a dot, so it is
+// safe as a path under a directory. Its letters are in lower case. Some of the texts hold private keys, so
+// a storage lets nobody but the program read them, and no reason it answers quotes one.
+//
+// Each method may be called from any thread, and waits where it must.
+trait CertificateStorage: Sendable
+  // Makes the storage ready, called once as the certificates start and before anything else. An `Err` is
+  // a failed start.
+  open() -> Result[unit, string] = Ok(())
+
+  // The text kept for `key`, whole as one `write` gave it, or `None` where there is none. `Err` is for a
+  // storage that cannot say.
+  read(key: string) -> Result[Option[string], string]
+
+  // Keeps `text` for `key`, in place of what was there. A reader sees the old text or the new, never a
+  // part of one, also where the program ends meanwhile.
+  write(key: string, text: string) -> Result[unit, string]
+
+  // Forgets the text for `key`; that there is none is no error.
+  remove(key: string) -> Result[unit, string]
+
+  // Takes the lock of `key`, which is apart from the text of the same key, waiting while another instance
+  // or another thread holds it, until the thread is cancelled. Closing what it answers lets it go, and so
+  // does the end of the program, however it ends.
+  lock(key: string) -> Result[Close, string]
+
+// A storage in the directory `root`, for the instances on one machine, or on several whose file system they
+// share with its locks. Every file in it can be read and written by the program's user alone, `0600`, from
+// the moment it exists, and every directory it makes is `0700`. Where `root` is there already its own
+// permissions are left as they are. A file is written beside its place, synced and renamed into it.
+class DirectoryStorage(val root: string): CertificateStorage
+  if root.isEmpty then fail("a directory to keep certificates in with an empty name")
+
+  override open() -> Result[unit, string] = said(makeDir(root))
+
+  override read(key: string) -> Result[Option[string], string]
+    val file = fileOf(key)?
+    fs.readBytes(file) match
+      // What is not UTF-8 is no text this wrote, and the reader finds that out from what it says.
+      Ok(bytes) -> Ok(Some(string.fromUtf8Lossy(bytes)))
+      Err(e) -> e.kind match
+        io.NotFound -> Ok(None)
+        _ -> Err(e.message)
+
+  override write(key: string, text: string) -> Result[unit, string]
+    val file = fileOf(key)?
+    said(makeParents(key))?
+    // A file replaced keeps its permissions, so one that others were let read is closed to them first.
+    val open = fs.permissions(file).ok.exists(mode -> mode != 0o600)
+    if open then said(fs.setPermissions(file, 0o600))?
+    said(fs.writeTextAtomic(file, text, mode = 0o600))
+
+  override remove(key: string) -> Result[unit, string] = said(fs.removeIfExists(fileOf(key)?).map(_ -> ()))
+
+  override lock(key: string) -> Result[Close, string]
+    val file = fileOf(s"$LockPart/$key")? + ".lock"
+    said(makeParents(s"$LockPart/$key"))?
+    said(fs.lock(file, mode = 0o600)).map(held -> held)
+
+  // The file of `key`, which is under `root` whatever the key.
+  private fileOf(key: string) -> Result[string, string] =
+    if isStorageKey(key) then Ok(s"$root/$key") else Err(s"`$key` is not a key of a certificate storage")
+
+  // Makes `root` and the directories `key` is in.
+  private makeParents(key: string) -> Result[unit, IoError]
+    var dir = root
+    makeDir(dir)?
+    for part in key.split("/").dropRight(1)
+      dir = s"$dir/$part"
+      makeDir(dir)?
+    Ok(())
+
+// The directory the locks are under, apart from the texts so that no name of one is a name of the other.
+private val LockPart = "locks"
+
+// Makes the directory `dir`, open to the program's user alone, where it is missing, and those above it as
+// the system makes them.
+private makeDir(dir: string) -> Result[unit, IoError]
+  if fs.isDir(dir) then return Ok(())
+  fs.createDirAll(dir)?
+  fs.setPermissions(dir, 0o700)
+
+// What went wrong as its sentence, which names the file and quotes nothing of what it holds.
+private said[T](result: Result[T, IoError]) -> Result[T, string] = result.mapErr(e -> e.message)
+
+// Whether `key` is one a storage is given.
+private isStorageKey(key: string) -> bool = key.split("/").forall(part ->
+  !part.isEmpty && !part.startsWith(".")
+    && part.forall(c -> 'a' <= c <= 'z' || '0' <= c <= '9' || c == '.' || c == '-' || c == '_'))

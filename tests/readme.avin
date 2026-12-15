@@ -50,7 +50,7 @@ readmeServed()
   val pages = Pages()
   val server = http.serve("127.0.0.1", 0, pages.handler()).ok.get
   defer server.shutdown()
-  val authority = FakeAuthority(Plan(), s"http://127.0.0.1:${server.port()}", _ -> None)
+  val authority = FakeAuthority(Plan(), () -> s"http://127.0.0.1:${server.port()}", _ -> None)
   defer authority.stop()
   val client = AcmeClient(Authority(authority.directory), generatePrivateKey(EcP256Key))
   val chain = certificateFor(client, generatePrivateKey(EcP256Key), pages).ok.get

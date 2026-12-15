@@ -1,0 +1,33 @@
+module tests
+
+// A `tls-alpn-01` challenge's certificate presented as an authority asks for it: in a real handshake
+// offering `acme-tls/1` alone, beside a site's own certificate on the same port.
+import avin.crypto.{EcP256Key, generatePrivateKey}
+import avin.crypto.x509.selfSigned
+import avin.net.http
+import avin.net.http.Response
+import avin.net.tls.{ChoosingTlsServer, Default, Present, TlsClient, TlsServer, TlsStream}
+import dev.turbineserver.acme.{Challenge, TlsAlpn01}
+
+@test("a client offering `acme-tls/1` alone is presented the challenge's certificate, and any other the site's")
+handshake()
+  val siteKey = generatePrivateKey(EcP256Key)
+  val siteCertificate = selfSigned(siteKey, ["localhost"]).ok.get.toPem()
+  val key = generatePrivateKey(EcP256Key)
+  val certificate = Challenge(TlsAlpn01, "localhost", "token", "token.thumbprint").certificate(key).ok.get.toPem()
+  val shown = TlsServer.of(certificate, key.toPem()).ok.get.offer(["acme-tls/1"])
+  val source = ChoosingTlsServer(
+    TlsServer.of(siteCertificate, siteKey.toPem()).ok.get,
+    hello -> if hello.offersOnly("acme-tls/1") && hello.serverName == Some("localhost") then Present(shown) else Default
+  )
+  val server = http.serve("127.0.0.1", 0, _ -> Response.text(200, "ok"), tls = Some(source)).ok.get
+  defer server.shutdown()
+  // The certificate is trusted here, and refused all the same for its critical `acmeIdentifier`, which only
+  // an authority knows (code 34); the site's would be refused as untrusted instead.
+  val asAuthority = TlsStream.connect("localhost", server.port(), TlsClient().trust(certificate).offer(["acme-tls/1"]))
+  assert(asAuthority.err.get.message.contains("code 34"))
+  val asOther = TlsStream.connect("localhost", server.port(), TlsClient().trust(certificate).offer(["http/1.1"]))
+  assert(!asOther.err.get.message.contains("code 34"))
+  val asBrowser = TlsStream.connect("localhost", server.port(), TlsClient().trust(siteCertificate).offer(["http/1.1"]))
+  assertEq(asBrowser.map(s -> s.protocol).mapErr(e -> e.message), Ok(Some("http/1.1")))
+  _ = asBrowser.ok.get.close()

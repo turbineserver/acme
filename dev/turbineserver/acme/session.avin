@@ -1,0 +1,239 @@
+module dev.turbineserver.acme
+
+// One conversation with an authority: its directory, its nonces, the requests signed with the account's
+// key, and the waiting between them, all within one time limit.
+
+import avin.crypto.{EcP256Key, EcdsaP256Sha256, PrivateKey, ecdsaFixedSignature}
+import avin.encoding.toBase64Url
+import avin.net.Url
+import avin.net.http.{BadUrl, Client, Request, Response}
+import avin.threads.sleep
+import avin.time.{Duration, monotonic, now, parseHttpDate, seconds, secondsOption}
+import dev.avinlang.json
+import dev.avinlang.json.{Json, JsonDecoder, JsonKey}
+
+// What the authority's documents hold of use here; members not named are passed over.
+private data DirectoryDoc(
+    newNonce: string,
+    newAccount: string,
+    newOrder: string,
+    meta: Option[MetaDoc]
+) derives JsonDecoder
+
+private data MetaDoc(termsOfService: Option[string]) derives JsonDecoder
+
+private data AccountDoc(status: string = "valid", contact: Option[Vector[string]]) derives JsonDecoder
+
+private data OrderDoc(
+    status: string,
+    authorizations: Vector[string],
+    finalize: string,
+    certificate: Option[string],
+    error: Option[ProblemDoc]
+) derives JsonDecoder
+
+private data IdentifierDoc(@JsonKey("type") kind: string, value: string) derives JsonDecoder
+
+private data AuthorizationDoc(
+    identifier: IdentifierDoc,
+    status: string,
+    challenges: Vector[ChallengeDoc]
+) derives JsonDecoder
+
+private data ChallengeDoc(
+    @JsonKey("type") kind: string,
+    url: string,
+    token: Option[string],
+    error: Option[ProblemDoc]
+) derives JsonDecoder
+
+private data ProblemDoc(
+    @JsonKey("type") kind: Option[string],
+    detail: Option[string],
+    status: Option[int],
+    identifier: Option[IdentifierDoc],
+    subproblems: Option[Vector[ProblemDoc]]
+) derives JsonDecoder
+
+private problemOf(doc: ProblemDoc) -> Problem = Problem(
+  doc.kind.getOrElse("about:blank"),
+  doc.detail.getOrElse(""),
+  doc.status,
+  doc.identifier.map(i -> i.value),
+  doc.subproblems.getOrElse(Vector.empty[ProblemDoc]()).map(p -> problemOf(p))
+)
+
+// How many times a request is signed again with a fresh nonce where the authority refuses its nonce.
+private val NonceRetries = 5
+
+// How long a connection is kept between requests: less than servers do, so that a request, which
+// cannot be repeated with the same nonce, is not sent on a connection being closed.
+private val KeptFor = seconds(2)
+
+// `text` as a value of the document type `T`, or why the reply from `url` is none.
+private decoded[T: JsonDecoder](url: string, response: Response) -> Result[T, AcmeError] =
+  json.decode[T](response.body).mapErr(e -> BadReply(url, e.toString()))
+
+// Whether `text` is base64url without padding, the form of every nonce and token.
+private isBase64Url(text: string) -> bool =
+  !text.isEmpty && text.forall(c -> 'a' <= c <= 'z' || 'A' <= c <= 'Z' || '0' <= c <= '9' || c == '-' || c == '_')
+
+// How long a response says to wait before asking again: `Retry-After`, in seconds or as a date.
+private retryAfter(response: Response) -> Option[Duration]
+  val text = response.header("Retry-After")?.trim
+  if !text.isEmpty && text.forall(c -> '0' <= c <= '9') then return secondsOption(text.toLongOption()?)
+  val wait = parseHttpDate(text).ok? - now()
+  Some(if wait.isNegative then Duration.Zero else wait)
+
+// The error a response with a status other than a `2xx` is.
+private refusalOf(response: Response) -> AcmeError
+  val problem = json.decode[ProblemDoc](response.body) match
+    Ok(doc) if doc.kind.isDefined || doc.detail.isDefined -> problemOf(doc)
+    _ -> Problem("about:blank", s"HTTP ${response.status} ${response.reason}".trim, Some(response.status))
+  val after = retryAfter(response)
+  if problem.isAcme("rateLimited") || response.status == 429 then RateLimited(problem, after)
+  else Refused(problem, after)
+
+// A request's body: `payload` signed by `key` as a flattened JSON Web Signature (RFC 7515), for `url`
+// and under `nonce`. The key is given whole where there is no `account`, and is otherwise named by the
+// account's URL.
+private signedBody(
+    key: PrivateKey,
+    account: Option[string],
+    nonce: string,
+    url: string,
+    payload: string
+) -> Result[string, AcmeError]
+  val who = account match
+    Some(kid) -> ("kid", Json.str(kid))
+    None -> ("jwk", Json.obj(key.publicKey.toJwk().members.map(m -> (m.0, Json.str(m.1)))*))
+  val header = Json.obj(("alg", Json.str("ES256")), ("nonce", Json.str(nonce)), ("url", Json.str(url)), who)
+  val protectedPart = toBase64Url(header.render)
+  val payloadPart = toBase64Url(payload)
+  val der = key.sign(EcdsaP256Sha256, protectedPart + "." + payloadPart).mapErr(e -> SigningFailed(e))?
+  val signature = ecdsaFixedSignature(der, EcdsaP256Sha256) match
+    Some(fixed) -> toBase64Url(fixed)
+    None -> fail("an ES256 signature has no fixed-width form")
+  Ok(
+    Json.obj(
+      ("protected", Json.str(protectedPart)),
+      ("payload", Json.str(payloadPart)),
+      ("signature", Json.str(signature))
+    ).render
+  )
+
+// A conversation of `settings`' client, ending `settings.timeLimit` after it is made.
+private class Session(private val settings: AcmeClient)
+  private val client = Client(
+    maxRedirects = 0,
+    maxResponseBytes = settings.maxResponseBytes,
+    idleTimeout = KeptFor,
+    proxy = settings.proxy
+  )
+  private val deadline = monotonic() + settings.timeLimit
+  private val secure = !settings.authority.directory.toLower.startsWith("http:")
+  // The newest nonce no request has used.
+  private var nonce: Option[string] = None
+  private var known: Option[DirectoryDoc] = None
+  // What the conversation is at, which an error about time says.
+  private var doing = "reading the authority's directory"
+
+  close() = client.close()
+
+  // Says what the requests from now on are for.
+  begin(activity: string) = doing = activity
+
+  // The authority's directory, asked for once.
+  directory() -> Result[DirectoryDoc, AcmeError]
+    if known is Some(d) then return Ok(d)
+    val url = settings.authority.directory
+    val response = send(Request("GET", url, headersFor("application/json")))?
+    if !succeeded(response) then return Err(refusalOf(response))
+    val doc = decoded[DirectoryDoc](url, response)?
+    known = Some(doc)
+    Ok(doc)
+
+  // Posts `payload` to `url`, signed, and answers a `2xx` response; any other is an error. Where the
+  // authority refuses the nonce the request is signed again with the one it gave, a bounded number of
+  // times.
+  post(
+      url: string,
+      payload: string,
+      account: Option[string],
+      accept: string = "application/json"
+  ) -> Result[Response, AcmeError]
+    var retries = 0
+    while true
+      allowed(url)?
+      val body = signedBody(settings.accountKey, account, freshNonce()?, url, payload)?
+      val headers = headersFor(accept) :+ ("Content-Type", "application/jose+json")
+      val response = send(Request("POST", url, headers).withBody(body))?
+      if succeeded(response) then return Ok(response)
+      refusalOf(response) match
+        Refused(problem, _) if problem.isAcme("badNonce") && retries < NonceRetries -> retries += 1
+        refusal -> return Err(refusal)
+    fail("unreachable")
+
+  // Reads `url` as ACME reads everything but its directory: by a signed request with an empty payload.
+  read(url: string, account: string, accept: string = "application/json") -> Result[Response, AcmeError] =
+    post(url, "", Some(account), accept)
+
+  // Reads the document at `url` until it is `settled`, waiting in between as the authority says to.
+  poll[T: JsonDecoder](url: string, account: string, settled: (T) -> bool) -> Result[T, AcmeError]
+    while true
+      val response = read(url, account)?
+      val value = decoded[T](url, response)?
+      if settled(value) then return Ok(value)
+      pause(response)?
+    fail("unreachable")
+
+  // Waits before what `response` described is asked for again: as long as it says, and at least the
+  // client's interval. A wait that would pass the time limit is not begun.
+  pause(response: Response) -> Result[unit, AcmeError]
+    val asked = retryAfter(response).getOrElse(Duration.Zero)
+    val wait = if asked > settings.pollInterval then asked else settings.pollInterval
+    if wait >= remaining() then return Err(TimeLimitPassed(doing))
+    sleep(wait)
+    Ok(())
+
+  // What answers a challenge's `token`: it and the account key's thumbprint (RFC 8555 § 8.1).
+  keyAuthorization(token: string) -> string = token + "." + settings.accountKey.publicKey.toJwk().thumbprint()
+
+  private remaining() -> Duration = deadline - monotonic()
+
+  private succeeded(response: Response) -> bool = 200 <= response.status < 300
+
+  private headersFor(accept: string) -> Vector[(string, string)] =
+    [("User-Agent", "turbine-acme"), ("Accept", accept), ("Accept-Language", "en")]
+
+  // Refuses a `url` that would take an `https` authority's conversation off TLS, or is no URL.
+  private allowed(url: string) -> Result[unit, AcmeError]
+    val scheme = Url.parse(url).mapErr(e -> HttpFailed(url, BadUrl(e)))?.scheme
+    if scheme == "https" || scheme == "http" && !secure then Ok(()) else Err(InsecureUrl(url))
+
+  // A nonce no request has used: the last response's, or one asked for.
+  private freshNonce() -> Result[string, AcmeError]
+    if nonce.isEmpty
+      val url = directory()?.newNonce
+      val response = send(Request("HEAD", url, headersFor("*/*")))?
+      if !succeeded(response) then return Err(refusalOf(response))
+      if nonce.isEmpty then return Err(BadReply(url, "it has no usable Replay-Nonce"))
+    val taken = nonce.get
+    nonce = None
+    Ok(taken)
+
+  // Sends `request` within the client's limits and what is left of the time, keeping the nonce its
+  // response brings.
+  private send(request: Request) -> Result[Response, AcmeError]
+    allowed(request.url)?
+    val left = remaining()
+    if left <= Duration.Zero then return Err(TimeLimitPassed(doing))
+    val limit = if left < settings.requestTimeout then left else settings.requestTimeout
+    val bounded = request.withTls(settings.tls).withConnectTimeout(limit).withTotalTimeout(limit).withoutDecoding()
+    client.send(bounded) match
+      Ok(response) ->
+        response.header("Replay-Nonce") match
+          Some(n) if isBase64Url(n) -> nonce = Some(n)
+          _ -> ()
+        Ok(response)
+      Err(e) -> Err(if remaining() <= Duration.Zero then TimeLimitPassed(doing) else HttpFailed(request.url, e))

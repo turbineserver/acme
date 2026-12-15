@@ -1,0 +1,88 @@
+module tests
+
+// What the tests share: the program under test's side of a challenge, a `Site` that shows what it is
+// given to a `FakeAuthority`, and the two started together with a client between them.
+import avin.crypto.{EcP256Key, PrivateKey, generatePrivateKey}
+import avin.net.TcpServer
+import avin.net.http
+import avin.net.http.Response
+import avin.net.tls.TlsClient
+import avin.threads.Mutex
+import avin.time.{Duration, millis, seconds}
+
+import dev.turbineserver.acme.{
+  Account, AcmeClient, AcmeError, Authority, CertificateChain, Challenge, ChallengeKind, ChallengeResponder, Http01,
+  TlsAlpn01
+}
+
+// The challenges shown now, and all that was presented and withdrawn, in order.
+data Showing(now: Vector[Challenge], events: Vector[string])
+
+// A responder showing HTTP-01 challenges on a web server of its own and TLS-ALPN-01 ones by the
+// certificate it keeps for the name. It cannot show a challenge for the name `broken`.
+class Site(val kinds: Vector[ChallengeKind] = [Http01], broken: string = ""): ChallengeResponder
+  private val showing = Mutex(Showing(Vector(), Vector()))
+  private val server: TcpServer = http.serve("127.0.0.1", 0, pagesOf(showing)).ok.get
+  val url: string = s"http://127.0.0.1:${server.port()}"
+
+  override present(challenge: Challenge) -> Result[unit, string]
+    showing.update(s -> Showing(s.now :+ challenge, s.events :+ s"present ${challenge.kind} ${challenge.name}"))
+    if challenge.name == broken then Err("the disk is full") else Ok(())
+
+  override withdraw(challenge: Challenge)
+    _ = showing.update(s ->
+      Showing(s.now.filter(c -> c != challenge), s.events :+ s"withdraw ${challenge.kind} ${challenge.name}"))
+
+  // The certificate presented for a name, as PEM.
+  certificates() -> @sendable (string) -> Option[string]
+    val from = showing
+    name -> from.get().now.find(c -> c.kind == TlsAlpn01 && c.name == name).map(c ->
+      c.certificate(generatePrivateKey(EcP256Key)).ok.get.toPem())
+
+  events() -> Vector[string] = showing.get().events
+
+  // Whether something was shown, and nothing is any longer, each challenge withdrawn once.
+  isTidy() -> bool
+    val all = showing.get()
+    val withdrawn = all.events.filter(e -> e.startsWith("withdraw "))
+    all.now.isEmpty && all.events.nonEmpty && withdrawn.length * 2 == all.events.length
+      && withdrawn.distinct.length == withdrawn.length
+
+  stop() = server.shutdown()
+
+private pagesOf(showing: Mutex[Showing]) -> http.Handler = r ->
+  showing.get().now.find(c -> c.kind == Http01 && c.path == r.path && r.header("Host") == Some(c.name)) match
+    Some(c) -> Response.text(200, c.keyAuthorization)
+    None -> Response.text(404, "nothing here")
+
+// An authority that follows `plan`, a site, and a client of the one.
+class Bench(
+    plan: Plan = Plan(),
+    kinds: Vector[ChallengeKind] = [Http01],
+    broken: string = "",
+    timeLimit: Duration = seconds(20),
+    requestTimeout: Duration = seconds(10),
+    maxResponseBytes: long = 1048576,
+    val accountKey: PrivateKey = generatePrivateKey(EcP256Key)
+)
+  val site = Site(kinds, broken)
+  val authority = FakeAuthority(plan, site.url, site.certificates())
+  val client = AcmeClient(
+    Authority(authority.directory),
+    accountKey,
+    timeLimit = timeLimit,
+    requestTimeout = requestTimeout,
+    pollInterval = millis(10),
+    maxResponseBytes = maxResponseBytes
+  )
+  val certificateKey: PrivateKey = generatePrivateKey(EcP256Key)
+
+  register() -> Account = client.register(["mailto:admin@example.com"], agreesToTerms = true).ok.get
+
+  // A certificate for `names`, asked for by a new account.
+  obtain(names: Vector[string]) -> Result[CertificateChain, AcmeError] =
+    client.obtain(register(), certificateKey, names, site)
+
+  stop()
+    authority.stop()
+    site.stop()

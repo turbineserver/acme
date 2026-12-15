@@ -1,0 +1,111 @@
+module dev.turbineserver.acme
+
+// What an authority says went wrong, and the errors a request for a certificate ends with.
+
+import avin.crypto.CryptoError
+import avin.net.http.HttpError
+import avin.time.Duration
+
+// The prefix of the problem types RFC 8555 defines.
+private val ProblemPrefix = "urn:ietf:params:acme:error:"
+
+// A problem document (RFC 7807), as an authority gives one: its `kind`, which is the document's `type`,
+// a URI such as `urn:ietf:params:acme:error:dns`, or `about:blank` where it gives none; its sentence for
+// a person, perhaps empty; the HTTP status it names; the DNS name it is about, where it is about one;
+// and the problems it is made of, usually one for each name.
+data Problem(
+    kind: string,
+    detail: string,
+    status: Option[int] = None,
+    name: Option[string] = None,
+    subproblems: Vector[Problem] = Vector.empty[Problem]()
+)
+
+impl Problem
+  // Whether this is ACME's own problem `short`, such as `rateLimited` or `caa`.
+  isAcme(short: string) -> bool = kind == ProblemPrefix + short
+
+// A problem shows as its short name, its sentence, and its subproblems in parentheses.
+impl Display for Problem
+  display(out: Writer, spec: FormatSpec)
+    val about = name.map(n -> s"$n: ").getOrElse("")
+    val said = if detail.isEmpty then "" else s": $detail"
+    val parts = if subproblems.isEmpty then "" else subproblems.map(p -> p.toString()).mkString(" (", "; ", ")")
+    out.writeField(about + kind.stripPrefix(ProblemPrefix) + said + parts, spec)
+
+// A name the authority did not accept as the program's, and why.
+data FailedName(name: string, problem: Problem)
+
+// Why an authority gave no certificate, or no account. No error holds a private key.
+data AcmeError
+  // A wildcard name, which an authority gives a certificate for only after a DNS-01 challenge.
+  WildcardName(name: string)
+  // A name that cannot be asked for: it is no DNS name, or is an IP address.
+  UnusableName(name: string, reason: string)
+  // No names at all were given.
+  NoNames
+  // The account's key or the certificate's is one the authority would not take.
+  UnusableKey(reason: string)
+  // A key did not sign.
+  SigningFailed(error: CryptoError)
+  // The authority has terms of service, at the URL `terms`, and the caller did not agree to them.
+  TermsNotAgreed(terms: string)
+  // The account is there and may not be used: its status is `deactivated` or `revoked`.
+  AccountNotValid(status: string)
+  // A request to `url` had no response: the connection, its TLS or its time failed, or the response was
+  // over the size limit.
+  HttpFailed(url: string, error: HttpError)
+  // A URL from an authority reached by `https` that is not itself `https`. Nothing was sent to it.
+  InsecureUrl(url: string)
+  // A response from `url` that is not what ACME says it is.
+  BadReply(url: string, reason: string)
+  // The authority is asked too often, for now: `retryAfter` is how long it says to wait, where it does.
+  RateLimited(problem: Problem, retryAfter: Option[Duration])
+  // The authority refused a request, for a reason other than its rate. `retryAfter` is how long it says
+  // to wait before asking again, as one that is busy may.
+  Refused(problem: Problem, retryAfter: Option[Duration])
+  // The authority offers no challenge for `name` that the responder can show; `offered` are those it does.
+  NoUsableChallenge(name: string, offered: Vector[string])
+  // The responder could not show the challenge for `name`.
+  NotPresented(name: string, reason: string)
+  // The authority looked and did not accept these names, each with what it found.
+  AuthorizationFailed(names: Vector[FailedName])
+  // Every name was accepted and the authority made no certificate.
+  OrderFailed(problem: Problem)
+  // The certificate that came is not the one asked for.
+  WrongCertificate(reason: string)
+  // The time limit passed, or would pass before the authority may be asked again, while `doing`.
+  TimeLimitPassed(doing: string)
+
+impl Error for AcmeError
+  // A sentence saying what went wrong.
+  message -> string = self match
+    WildcardName(name) -> s"`$name` is a wildcard, which needs a DNS-01 challenge, and this client answers none"
+    UnusableName(name, reason) -> s"no certificate can be asked for `$name`: $reason"
+    NoNames -> "a certificate needs at least one name"
+    UnusableKey(reason) -> reason
+    SigningFailed(_) -> "the key did not sign"
+    TermsNotAgreed(terms) -> s"the authority's terms of service are not agreed to: $terms"
+    AccountNotValid(status) -> s"the account is $status"
+    HttpFailed(url, _) -> s"asking $url"
+    InsecureUrl(url) -> s"the authority gave a URL that is not https: $url"
+    BadReply(url, reason) -> s"the reply from $url is not ACME's: $reason"
+    RateLimited(problem, after) -> s"the authority limits the rate of requests: $problem${waiting(after)}"
+    Refused(problem, after) -> s"the authority refused: $problem${waiting(after)}"
+    NoUsableChallenge(name, offered) ->
+      s"no challenge for $name can be answered; the authority offers ${offered.mkString(", ")}"
+    NotPresented(name, reason) -> s"the challenge for $name could not be shown: $reason"
+    AuthorizationFailed(names) -> names.map(f -> s"$f").mkString("the authority did not accept ", "; ", "")
+    OrderFailed(problem) -> s"the authority made no certificate: $problem"
+    WrongCertificate(reason) -> s"the certificate is not the one asked for: $reason"
+    TimeLimitPassed(doing) -> s"the time limit passed while $doing"
+
+  cause -> Option[Error] = self match
+    SigningFailed(error) -> Some(error)
+    HttpFailed(_, error) -> Some(error)
+    _ -> None
+
+impl Display for FailedName
+  display(out: Writer, spec: FormatSpec) = out.writeField(s"$name ($problem)", spec)
+
+private waiting(after: Option[Duration]) -> string = after.map(d -> s" (wait $d)").getOrElse("")

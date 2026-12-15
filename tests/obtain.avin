@@ -1,0 +1,152 @@
+module tests
+
+// Accounts and certificates obtained: each kind of challenge, several names, names already authorized,
+// decisions that take a while, and an authority of its own root reached over TLS.
+import avin.crypto.{EcP256Key, generatePrivateKey}
+import avin.crypto.x509.selfSigned
+import avin.net.http.Tls
+import avin.net.tls.{TlsClient, TlsServer}
+import avin.time.{millis, monotonic, now, seconds}
+import dev.avinlang.json.{Arr, Str}
+import dev.turbineserver.acme.{AcmeClient, Account, Authority, HttpFailed, Http01, TermsNotAgreed, TlsAlpn01}
+
+@test("an HTTP-01 challenge is answered, and the chain is for the name and the key asked for")
+overHttp()
+  val b = Bench()
+  defer b.stop()
+  val chain = b.obtain(["www.example.com"]).ok.get
+  assertEq(chain.leaf.dnsNames, ["www.example.com"])
+  assertEq(chain.leaf.publicKey.ok.get.toDer(), b.certificateKey.publicKey.toDer())
+  assertEq(chain.certificates.length, 2)
+  assert(chain.notAfter > now())
+  assert(TlsServer.of(chain.toPem(), b.certificateKey.toPem()).isOk)
+  assertEq(b.site.events(), ["present http-01 www.example.com", "withdraw http-01 www.example.com"])
+
+@test("a TLS-ALPN-01 challenge is answered by the challenge's certificate")
+overTls()
+  val b = Bench(kinds = [TlsAlpn01])
+  defer b.stop()
+  assertEq(b.obtain(["www.example.com"]).ok.get.leaf.dnsNames, ["www.example.com"])
+  assertEq(b.site.events(), ["present tls-alpn-01 www.example.com", "withdraw tls-alpn-01 www.example.com"])
+
+@test("the first of the responder's kinds that the authority offers is the one answered")
+kindsInOrder()
+  val b = Bench(kinds = [TlsAlpn01, Http01])
+  defer b.stop()
+  assert(b.obtain(["a.example"]).isOk)
+  assertEq(b.site.events()(0), "present tls-alpn-01 a.example")
+  val c = Bench(Plan(offers = ["dns-01", "http-01"]), kinds = [TlsAlpn01, Http01])
+  defer c.stop()
+  assert(c.obtain(["a.example"]).isOk)
+  assertEq(c.site.events()(0), "present http-01 a.example")
+
+@test("several names are in one certificate, each asked for once, in lower case and ASCII")
+severalNames()
+  val b = Bench()
+  defer b.stop()
+  val chain = b.obtain(["Example.com", "www.example.com", "example.com", "bücher.example"]).ok.get
+  assertEq(chain.leaf.dnsNames, ["example.com", "www.example.com", "xn--bcher-kva.example"])
+  assertEq(b.site.events().take(3).map(e -> e.take(7)), ["present", "present", "present"])
+  assertEq(b.site.events().length, 6)
+  assert(b.site.isTidy())
+
+@test("a name already authorized is not challenged again")
+alreadyValid()
+  val b = Bench(Plan(valid = ["old.example"]))
+  defer b.stop()
+  assertEq(b.obtain(["old.example", "new.example"]).ok.get.leaf.dnsNames, ["old.example", "new.example"])
+  assertEq(b.site.events(), ["present http-01 new.example", "withdraw http-01 new.example"])
+
+@test("an order whose names are all authorized is finalized at once")
+allValid()
+  val b = Bench(Plan(valid = ["old.example"]))
+  defer b.stop()
+  assert(b.obtain(["old.example"]).isOk)
+  assertEq(b.site.events(), [])
+  assertEq(b.authority.count("POST /authorization/0"), 0)
+
+@test("what is undecided is asked for again until it is decided, the order's certificate too")
+pendingThenValid()
+  val b = Bench(Plan(polls = 3))
+  defer b.stop()
+  assert(b.obtain(["www.example.com"]).isOk)
+  // Once for its challenges, three times undecided, once decided.
+  assertEq(b.authority.count("POST /authorization/0"), 5)
+  assert(b.site.isTidy())
+
+@test("an authority that says when to ask again is not asked sooner")
+retryAfterHonoured()
+  val b = Bench(Plan(polls = 1, retryAfter = Some("1")))
+  defer b.stop()
+  val start = monotonic()
+  assert(b.obtain(["www.example.com"]).isOk)
+  // One wait for the authorization and one for the certificate.
+  assert(monotonic() - start >= seconds(2))
+  assertEq(b.authority.count("POST /authorization/0"), 3)
+
+@test("a Retry-After written as a date is a wait until then")
+retryAfterDate()
+  val at = (now() + seconds(3)).toHttpDate()
+  val b = Bench(Plan(polls = 1, retryAfter = Some(at)))
+  defer b.stop()
+  val start = monotonic()
+  assert(b.obtain(["www.example.com"]).isOk)
+  assert(monotonic() - start >= millis(1500))
+
+@test("each response's nonce is used for the next request, so one is asked for once")
+noncesReused()
+  val b = Bench()
+  defer b.stop()
+  val account = b.register()
+  assertEq(b.authority.count("HEAD /nonce"), 1)
+  assert(b.client.obtain(account, b.certificateKey, ["www.example.com"], b.site).isOk)
+  assertEq(b.authority.count("HEAD /nonce"), 2)
+
+@test("an account is made with its contacts and the caller's agreement, and found again by its key")
+accounts()
+  val b = Bench()
+  defer b.stop()
+  assertEq(b.client.findAccount(), Ok(None))
+  val account = b.client.register(["mailto:admin@example.com"], agreesToTerms = true).ok.get
+  assertEq(account, Account(b.authority.url + "/account/0", ["mailto:admin@example.com"]))
+  assertEq(b.authority.members()(0).contact, Some(Arr([Str("mailto:admin@example.com")])))
+  assert(b.authority.members()(0).agreed)
+  assertEq(b.client.findAccount(), Ok(Some(account)))
+  // Registered again it is the same account, as it was.
+  assertEq(b.client.register([], agreesToTerms = true), Ok(account))
+  assertEq(b.authority.members().length, 1)
+
+@test("terms not agreed to are an error naming them, and no account is asked for")
+termsNotAgreed()
+  val b = Bench()
+  defer b.stop()
+  val terms = "https://authority.example/terms"
+  assertEq(b.client.termsOfService(), Ok(Some(terms)))
+  assertEq(b.client.register([], agreesToTerms = false), Err(TermsNotAgreed(terms)))
+  assertEq(b.authority.count("POST /account"), 0)
+
+@test("where an authority has no terms there is nothing to agree to")
+noTerms()
+  val b = Bench(Plan(terms = false))
+  defer b.stop()
+  assertEq(b.client.termsOfService(), Ok(None))
+  assertEq(b.client.register([], agreesToTerms = false).ok.get.contacts, [])
+  assert(!b.authority.members()(0).agreed)
+
+@test("an authority of its own root is reached over TLS by a client that trusts the root, and by no other")
+privateAuthority()
+  val site = Site()
+  defer site.stop()
+  val key = generatePrivateKey(EcP256Key)
+  val root = selfSigned(key, ["127.0.0.1"]).ok.get.toPem()
+  val authority = FakeAuthority(Plan(), site.url, site.certificates(), Some(TlsServer.of(root, key.toPem()).ok.get))
+  defer authority.stop()
+  val accountKey = generatePrivateKey(EcP256Key)
+  val at = Authority(authority.directory)
+  val client = AcmeClient(at, accountKey, tls = TlsClient().trust(root), pollInterval = millis(10))
+  val account = client.register([], agreesToTerms = true).ok.get
+  assert(account.url.startsWith("https://"))
+  assert(client.obtain(account, generatePrivateKey(EcP256Key), ["www.example.com"], site).isOk)
+  AcmeClient(at, accountKey).findAccount() match
+    Err(HttpFailed(url, Tls(_))) -> assertEq(url, authority.directory)
+    other -> fail(s"answered $other")

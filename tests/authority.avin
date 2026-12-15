@@ -1,0 +1,377 @@
+module tests
+
+// An ACME authority on 127.0.0.1, written from RFC 8555 apart from the client it tests. It checks all it
+// is sent, the signature of every request, its nonce, its `url`, how it names its key, what is shown for
+// a challenge and what a signing request asks, and refuses what is wrong, so a client that gets a
+// certificate from it has done each of them right. What it does beside, a `Plan` says.
+import avin.crypto.{
+  EcP256Key, EcdsaP256Sha256, PublicKey, ecdsaDerSignature, generatePrivateKey, publicKeyFromDer, sha256
+}
+
+import avin.crypto.x509.{acmeIdentifier, certificateFromPem, selfSigned}
+import avin.encoding.{fromBase64Url, fromHex, toBase64Url}
+import avin.net.TcpServer
+import avin.net.http
+import avin.net.http.{Request, Response, ServerRequest}
+import avin.net.tls.TlsSource
+import avin.threads.Mutex
+import dev.avinlang.json
+import dev.avinlang.json.{Arr, Bool, Json, Null, Obj, Str}
+
+// What the authority does beside issuing certificates. `intercept` is asked first about every request,
+// by its path and how many times that path has been asked for, this time included, and what it answers is
+// sent in place of the authority's own answer. A name of `valid` is already authorized, and one of
+// `refused` found wanting with the problem document beside it. Each decision is seen only after `polls`
+// readings, each answered with `retryAfter`, where there is one, for its `Retry-After`.
+data Plan(
+    intercept: @sendable (string, int) -> Option[Response] = (_, _) -> None,
+    valid: Vector[string] = Vector.empty[string](),
+    refused: Vector[(string, string)] = Vector.empty[(string, string)](),
+    offers: Vector[string] = ["dns-01", "http-01", "tls-alpn-01"],
+    polls: int = 0,
+    retryAfter: Option[string] = None,
+    terms: bool = true,
+    otherKey: bool = false,
+    otherNames: Option[Vector[string]] = None
+)
+
+data Member(jwk: Json, contact: Option[Json], agreed: bool, status: string)
+data Authorization(name: string, token: string, told: bool, left: int, outcome: string, error: Option[Json])
+data Order(names: Vector[string], authorizations: Vector[int], finalized: bool, left: int, chain: string)
+
+// What the authority has been told and has given out.
+class Books()
+  var nonces: Vector[string] = Vector()
+  var made = 0
+  var members: Vector[Member] = Vector()
+  var authorizations: Vector[Authorization] = Vector()
+  var orders: Vector[Order] = Vector()
+  // Every request, as its method and path, and the protected header of every signed one.
+  var log: Vector[string] = Vector()
+  var headers: Vector[string] = Vector()
+
+  freshNonce() -> string
+    made += 1
+    val nonce = toBase64Url(sha256(s"nonce $made"))
+    nonces = nonces :+ nonce
+    nonce
+
+  // Whether `nonce` was given out and not used before, after which it has been.
+  use(nonce: string) -> bool
+    val good = nonces.contains(nonce)
+    nonces = nonces.filter(n -> n != nonce)
+    good
+
+// A problem document's response.
+problem(status: int, kind: string, detail: string) -> Response = Response.bytes(
+  status,
+  Json.obj(
+    ("type", Str("urn:ietf:params:acme:error:" + kind)),
+    ("detail", Str(detail)),
+    ("status", Json.num(status))
+  ).render.utf8,
+  "application/problem+json"
+)
+
+// The thumbprint of a key given as a JWK, by RFC 7638's own steps.
+thumbprintOf(jwk: Json) -> string
+  val required = if jwk("kty") == Str("RSA") then ["e", "kty", "n"] else ["crv", "kty", "x", "y"]
+  toBase64Url(sha256(required.map(k -> s"\"$k\":${jwk(k).render}").mkString("{", ",", "}")))
+
+// The public key of a P-256 JWK.
+keyOf(jwk: Json) -> Result[PublicKey, string]
+  if jwk.get("kty") != Some(Str("EC")) || jwk.get("crv") != Some(Str("P-256")) then return Err("not a P-256 key")
+  val x = fromBase64Url(jwk("x").asString.getOrElse("")).mapErr(e -> e.message)?
+  val y = fromBase64Url(jwk("y").asString.getOrElse("")).mapErr(e -> e.message)?
+  val head = fromHex("3059301306072a8648ce3d020106082a8648ce3d03010703420004").ok.get
+  publicKeyFromDer(head ++ x ++ y).mapErr(e -> e.message)
+
+// Whether `signature`, as a JWS carries it, is ES256 by `key` over the two parts.
+es256Holds(key: PublicKey, protectedPart: string, payload: string, signature: string) -> bool
+  val fixed = fromBase64Url(signature) match
+    Ok(bytes) -> bytes
+    Err(_) -> return false
+  ecdsaDerSignature(fixed, EcdsaP256Sha256) match
+    Some(der) -> key.verify(EcdsaP256Sha256, protectedPart + "." + payload, der) == Ok(true)
+    None -> false
+
+// A signed request that was found good: its payload, its key, and its account's number where the
+// account was named.
+data Signed(payload: string, jwk: Json, account: Option[int])
+
+// The authority, looking for the pages of HTTP-01 challenges at `site`, whatever the name, and for the
+// certificates of TLS-ALPN-01 ones by `presented`.
+class FakeAuthority(
+    plan: Plan,
+    site: string,
+    presented: @sendable (string) -> Option[string],
+    tls: Option[TlsSource] = None
+)
+  val books = Mutex(Books())
+  private val scheme = if tls.isDefined then "https" else "http"
+  private val server: TcpServer =
+    http.serve("127.0.0.1", 0, handlerOf(plan, site, presented, books, scheme), tls = tls).ok.get
+  val url: string = s"$scheme://127.0.0.1:${server.port()}"
+  val directory: string = url + "/directory"
+
+  stop() = server.shutdown()
+
+  log() -> Vector[string] = books.with(b -> b.log)
+
+  // How many requests there were for `what`, a method and a path.
+  count(what: string) -> int = log().count(l -> l == what)
+
+  headers() -> Vector[Json] = books.with(b -> b.headers).map(h -> json.parse(h).ok.get)
+
+  members() -> Vector[Member] = books.with(b -> b.members)
+
+private handlerOf(
+    plan: Plan,
+    site: string,
+    presented: @sendable (string) -> Option[string],
+    books: Mutex[Books],
+    scheme: string
+) -> http.Handler
+  val root = generatePrivateKey(EcP256Key)
+  val rootPem = selfSigned(root, ["root.example"]).ok.get.toPem()
+  r ->
+    val path = r.path
+    val base = s"$scheme://${r.header("Host").getOrElse("")}"
+    val what = s"${r.method} $path"
+    val times = books.with(b ->
+      b.log = b.log :+ what
+      b.log.count(l -> l == what))
+    val answer = plan.intercept(path, times) match
+      Some(response) -> response
+      None ->
+        if what == "GET /directory" then directoryOf(plan, base)
+        elif what == "HEAD /nonce" then Response.empty(200)
+        elif r.method != "POST" then problem(405, "malformed", "everything else is a POST")
+        else checkSigned(r, books, base) match
+          Err(response) -> response
+          Ok(signed) ->
+            val parts = path.split("/").drop(1)
+            val id = if parts.length > 1 then parts(1).toIntOption().get else 0
+            parts(0) match
+              "account" -> accountOf(signed, plan, books, base)
+              "order" -> if parts.length == 1 then orderOf(signed, plan, books, base)
+              else showOrder(id, plan, books, base, true)
+              "authorization" -> showAuthorization(id, plan, books, base)
+              "challenge" -> lookAt(id, parts(2), signed, plan, books, site, presented)
+              "finalize" -> finalizeOrder(id, signed, books) match
+                Err(response) -> response
+                Ok(asked) ->
+                  val key = if plan.otherKey then generatePrivateKey(EcP256Key).publicKey else asked.key
+                  val leaf = certify(root, plan.otherNames.getOrElse(asked.names), key).toPem()
+                  val left = plan.polls
+                  books.with(b ->
+                    val order = b.orders(id) with {finalized = true, left = left, chain = leaf + rootPem}
+                    b.orders = b.orders.updated(id, order))
+                  showOrder(id, plan, books, base, false)
+              "certificate" ->
+                if r.header("Accept") != Some("application/pem-certificate-chain")
+                  problem(406, "malformed", "a chain is asked for as one")
+                else
+                  val chain = books.with(b -> b.orders(id).chain)
+                  Response.bytes(200, chain.utf8, "application/pem-certificate-chain")
+              _ -> problem(404, "malformed", s"nothing at $path")
+    if what == "GET /directory" then answer
+    else answer.withHeader("Replay-Nonce", books.with(b -> b.freshNonce())).withHeader("Cache-Control", "no-store")
+
+private directoryOf(plan: Plan, base: string) -> Response
+  val meta = if plan.terms then Json.obj(("termsOfService", Str("https://authority.example/terms"))) else Json.obj()
+  Response.json(
+    200,
+    Json.obj(
+      ("newNonce", Str(base + "/nonce")),
+      ("newAccount", Str(base + "/account")),
+      ("newOrder", Str(base + "/order")),
+      ("revokeCert", Str(base + "/revoke")),
+      ("meta", meta)
+    ).render
+  )
+
+private malformed(detail: string) -> Response = problem(400, "malformed", detail)
+
+private partOf(body: Json, name: string) -> Result[string, Response] = body.get(name) match
+  Some(Str(s)) -> Ok(s)
+  _ -> Err(malformed(s"no `$name`"))
+
+// The signed request `r`, checked as RFC 8555 § 6 says to.
+private checkSigned(r: ServerRequest, books: Mutex[Books], base: string) -> Result[Signed, Response]
+  if r.header("Content-Type") != Some("application/jose+json") then
+    return Err(problem(415, "malformed", "the content is not application/jose+json"))
+  if r.header("User-Agent").isEmpty then return Err(malformed("no User-Agent"))
+  val body = json.parse(r.body).mapErr(e -> malformed(e.toString()))?
+  if body.keys.sorted != ["payload", "protected", "signature"] then return Err(malformed("not a flattened JWS"))
+  val protectedPart = partOf(body, "protected")?
+  val payloadPart = partOf(body, "payload")?
+  val signature = partOf(body, "signature")?
+  val headerText = fromBase64Url(protectedPart).mapErr(e -> malformed(e.message))?
+  val payload = fromBase64Url(payloadPart).mapErr(e -> malformed(e.message))?
+  val header = json.parse(headerText.toArray()).mapErr(e -> malformed(e.toString()))?
+  books.with(b -> b.headers = b.headers :+ header.render)
+  if header.get("alg") != Some(Str("ES256")) then return Err(problem(400, "badSignatureAlgorithm", "not ES256"))
+  if header.get("url") != Some(Str(base + r.target)) then
+    return Err(problem(401, "unauthorized", s"`url` is not ${base + r.target}"))
+  val (jwk, account) = (header.get("jwk"), header.get("kid")) match
+    (Some(key), None) ->
+      if r.path != "/account" then return Err(malformed("a `jwk` is for a new account"))
+      (key, None)
+    (None, Some(Str(kid))) ->
+      if r.path == "/account" then return Err(malformed("a new account is asked for by `jwk`"))
+      val members = books.with(b -> b.members)
+      val at = members.zipWithIndex.find(m -> kid == s"$base/account/${m.1}")
+      if at is None then return Err(problem(400, "accountDoesNotExist", s"no account $kid"))
+      (at.get.0.jwk, Some(at.get.1))
+    _ -> return Err(malformed("one of `jwk` and `kid`"))
+  val key = keyOf(jwk).mapErr(e -> problem(400, "badPublicKey", e))?
+  if !es256Holds(key, protectedPart, payloadPart, signature) then return Err(malformed("the signature does not hold"))
+  val nonce = header.get("nonce").flatMap(n -> n.asString).getOrElse("")
+  if !books.with(b -> b.use(nonce)) then return Err(problem(400, "badNonce", "an unknown nonce, or a used one"))
+  Ok(Signed(string.fromUtf8Lossy(payload.toArray()), jwk, account))
+
+private accountOf(signed: Signed, plan: Plan, books: Mutex[Books], base: string) -> Response
+  val asked = json.parse(signed.payload).ok.get
+  val jwk = signed.jwk
+  val known = books.with(b -> b.members.zipWithIndex.find(m -> m.0.jwk == jwk).map(m -> m.1))
+  known match
+    Some(id) -> showMember(200, books.with(b -> b.members(id)), id, base)
+    None ->
+      if asked.get("onlyReturnExisting") == Some(Bool(true)) then return problem(
+        400,
+        "accountDoesNotExist",
+        "no account"
+      )
+      val agreed = asked.get("termsOfServiceAgreed") == Some(Bool(true))
+      if plan.terms && !agreed then return problem(403, "userActionRequired", "the terms are not agreed to")
+      val member = Member(jwk, asked.get("contact"), agreed, "valid")
+      val id = books.with(b ->
+        b.members = b.members :+ member
+        b.members.length - 1)
+      showMember(201, member, id, base)
+
+private showMember(status: int, member: Member, id: int, base: string) -> Response =
+  Response.json(
+    status,
+    Json.obj(("status", Str(member.status)), ("contact", member.contact.getOrElse(Arr(Vector())))).render
+  ).withHeader("Location", s"$base/account/$id")
+
+private orderOf(signed: Signed, plan: Plan, books: Mutex[Books], base: string) -> Response
+  val identifiers = json.parse(signed.payload).ok.get("identifiers").asVector.get
+  if !identifiers.forall(i -> i("type") == Str("dns")) then return problem(400, "unsupportedIdentifier", "not DNS")
+  val names = identifiers.map(i -> i("value").asString.get)
+  val id = books.with(b ->
+    val from = b.authorizations.length
+    for name in names
+      val token = toBase64Url(sha256(s"token for $name ${b.authorizations.length}"))
+      val already = plan.valid.contains(name)
+      b.authorizations = b.authorizations
+        :+ Authorization(name, token, already, 0, if already then "valid" else "pending", None)
+    b.orders = b.orders :+ Order(names, (from ..< from + names.length).toVector, false, 0, "")
+    b.orders.length - 1)
+  val shown = showOrder(id, plan, books, base, false)
+  Response(201, "Created", shown.headers, shown.body).withHeader("Location", s"$base/order/$id")
+
+// The order `id`; a reading of one being worked on brings its end nearer.
+private showOrder(id: int, plan: Plan, books: Mutex[Books], base: string, reading: bool) -> Response
+  val (order, states) = books.with(b ->
+    val o = b.orders(id)
+    if reading && o.finalized && o.left > 0 then b.orders = b.orders.updated(id, o with {left = o.left - 1})
+    (o, o.authorizations.map(a -> b.authorizations(a).outcome)))
+  val status = if order.finalized then if order.left > 0 then "processing" else "valid"
+  elif states.contains("invalid") then "invalid"
+  elif states.forall(s -> s == "valid") then "ready"
+  else "pending"
+  val members = Vector(
+    ("status", Str(status)),
+    ("identifiers", Arr(order.names.map(n -> Json.obj(("type", Str("dns")), ("value", Str(n)))))),
+    ("authorizations", Arr(order.authorizations.map(a -> Str(s"$base/authorization/$a")))),
+    ("finalize", Str(s"$base/finalize/$id"))
+  )
+  val all = if status == "valid" then members :+ ("certificate", Str(s"$base/certificate/$id")) else members
+  later(Response.json(200, Obj(all).render), status == "processing", plan)
+
+private later(response: Response, undecided: bool, plan: Plan) -> Response = plan.retryAfter match
+  Some(text) if undecided -> response.withHeader("Retry-After", text)
+  _ -> response
+
+private showAuthorization(id: int, plan: Plan, books: Mutex[Books], base: string) -> Response
+  val a = books.with(b ->
+    val a = b.authorizations(id)
+    if a.told && a.left > 0 then b.authorizations = b.authorizations.updated(id, a with {left = a.left - 1})
+    a)
+  val status = if a.left > 0 then "pending" else a.outcome
+  val challenges = plan.offers.map(kind -> Obj(
+      Vector(
+        ("type", Str(kind)),
+        ("url", Str(s"$base/challenge/$id/$kind")),
+        ("status", Str(status)),
+        ("token", Str(a.token))
+      ) ++ (a.error match
+        Some(e) if status == "invalid" && kind != "dns-01" -> Vector(("error", e))
+        _ -> Vector())
+  ))
+  val shown = Json.obj(
+    ("identifier", Json.obj(("type", Str("dns")), ("value", Str(a.name)))),
+    ("status", Str(status)),
+    ("challenges", Arr(challenges)),
+    ("wildcard", Null)
+  )
+  later(Response.json(200, shown.render), status == "pending", plan)
+
+// Looks at what is shown for authorization `id`, having been told to.
+private lookAt(
+    id: int,
+    kind: string,
+    signed: Signed,
+    plan: Plan,
+    books: Mutex[Books],
+    site: string,
+    presented: @sendable (string) -> Option[string]
+) -> Response
+  if signed.payload != "{}" then return malformed("a challenge is answered with an empty object")
+  val a = books.with(b -> b.authorizations(id))
+  val expected = a.token + "." + thumbprintOf(signed.jwk)
+  val seen = if kind == "http-01" then pageHolds(site, a.name, a.token, expected)
+  else certificateHolds(presented(a.name), a.name, expected)
+  val refused = plan.refused.find(r -> r.0 == a.name).map(r -> json.parse(r.1).ok.get)
+  val error = refused.orElse(seen.err.map(e ->
+    Json.obj(("type", Str("urn:ietf:params:acme:error:incorrectResponse")), ("detail", Str(e)))))
+  val polls = plan.polls
+  val outcome = if error.isEmpty then "valid" else "invalid"
+  books.with(b ->
+    val now = b.authorizations(id) with {told = true, left = polls, outcome = outcome, error = error}
+    b.authorizations = b.authorizations.updated(id, now))
+  Response.json(200, Json.obj(("type", Str(kind)), ("status", Str("processing")), ("token", Str(a.token))).render)
+
+private pageHolds(site: string, name: string, token: string, expected: string) -> Result[unit, string]
+  val url = site + "/.well-known/acme-challenge/" + token
+  val page = http.send(Request("GET", url, [("Host", name)])).mapErr(e -> e.message)?
+  if page.status != 200 then return Err(s"a ${page.status}")
+  if page.text == expected then Ok(()) else Err(s"the page holds ${page.text}")
+
+private certificateHolds(shown: Option[string], name: string, expected: string) -> Result[unit, string]
+  val pem = shown match
+    Some(text) -> text
+    None -> return Err("no certificate is presented")
+  val certificate = certificateFromPem(pem).mapErr(e -> e.message)?
+  if certificate.dnsNames != [name] then return Err("it is for other names")
+  val digest = Vector(byte(4), byte(32)) ++ sha256(expected)
+  certificate.extension("1.3.6.1.5.5.7.1.31") match
+    Some(e) if e.critical && e.value == digest -> Ok(())
+    _ -> Err("it does not hold the key authorization's digest")
+
+// What order `id` is finalized with, where it may be.
+private finalizeOrder(id: int, signed: Signed, books: Mutex[Books]) -> Result[Asked, Response]
+  val (order, ready) = books.with(b ->
+    val o = b.orders(id)
+    (o, o.authorizations.forall(a -> b.authorizations(a).outcome == "valid" && b.authorizations(a).left == 0)))
+  if !ready then return Err(problem(403, "orderNotReady", "a name is not authorized"))
+  val csr = json.parse(signed.payload).ok.get("csr").asString.get
+  val der = fromBase64Url(csr).mapErr(e -> problem(400, "badCSR", e.message))?
+  val asked = readRequest(der).mapErr(e -> problem(400, "badCSR", e))?
+  if asked.names.sorted != order.names.sorted then return Err(problem(400, "badCSR", "other names than the order's"))
+  if Some(asked.key.toDer()) == keyOf(signed.jwk).ok.map(k -> k.toDer()) then
+    return Err(problem(400, "badCSR", "the account's own key"))
+  Ok(asked)

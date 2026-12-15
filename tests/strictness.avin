@@ -1,0 +1,57 @@
+module tests
+
+// That the tests' authority refuses what it should: requests written by hand, each wrong in one thing
+// beside one that is right, so a client it accepts is known to have done that thing.
+import avin.crypto.{EcP256Key, EcdsaP256Sha256, PrivateKey, ecdsaFixedSignature, generatePrivateKey}
+import avin.encoding.toBase64Url
+import avin.net.http
+import avin.net.http.{Request, Response}
+import dev.avinlang.json
+import dev.avinlang.json.{Json, Str}
+
+private nonceOf(a: FakeAuthority) -> string = http.head(a.url + "/nonce").ok.get.header("Replay-Nonce").get
+
+private jwkOf(key: PrivateKey) -> (string, Json) = ("jwk", json.parse(key.publicKey.toJwk().toJson()).ok.get)
+
+// Posts `{}` to `path`, the protected header saying `nonce`, `url` and `who`, signed by `key`.
+private send(
+    a: FakeAuthority,
+    path: string,
+    nonce: string,
+    url: string,
+    who: (string, Json),
+    key: PrivateKey
+) -> Response
+  val header = Json.obj(("alg", Str("ES256")), ("nonce", Str(nonce)), ("url", Str(url)), who)
+  val input = toBase64Url(header.render) + "." + toBase64Url("{}")
+  val signature = ecdsaFixedSignature(key.sign(EcdsaP256Sha256, input).ok.get, EcdsaP256Sha256).get
+  val body = Json.obj(
+    ("protected", Str(input.split(".")(0))),
+    ("payload", Str(input.split(".")(1))),
+    ("signature", Str(toBase64Url(signature)))
+  ).render
+  http.send(
+    Request("POST", a.url + path, [("Content-Type", "application/jose+json"), ("User-Agent", "tests")]).withBody(body)
+  ).ok.get
+
+private kindOf(r: Response) -> string =
+  json.parse(r.body).ok.get("type").asString.get.stripPrefix("urn:ietf:params:acme:error:")
+
+@test("the authority takes a nonce once, and refuses a wrong url, a wrong key and a key named the wrong way")
+authorityRefuses()
+  val a = FakeAuthority(Plan(terms = false), "http://127.0.0.1:1", _ -> None)
+  defer a.stop()
+  val key = generatePrivateKey(EcP256Key)
+  val at = a.url + "/account"
+  val nonce = nonceOf(a)
+  assertEq(send(a, "/account", nonce, at, jwkOf(key), key).status, 201)
+  assertEq(kindOf(send(a, "/account", nonce, at, jwkOf(key), key)), "badNonce")
+  assertEq(kindOf(send(a, "/account", "invented", at, jwkOf(key), key)), "badNonce")
+  assertEq(kindOf(send(a, "/account", nonceOf(a), a.url + "/order", jwkOf(key), key)), "unauthorized")
+  assertEq(kindOf(send(a, "/account", nonceOf(a), at, jwkOf(key), generatePrivateKey(EcP256Key))), "malformed")
+  assertEq(kindOf(send(a, "/order", nonceOf(a), a.url + "/order", jwkOf(key), key)), "malformed")
+  assertEq(kindOf(send(a, "/account", nonceOf(a), at, ("kid", Str(at + "/0")), key)), "malformed")
+  assertEq(
+    kindOf(send(a, "/order", nonceOf(a), a.url + "/order", ("kid", Str(at + "/9")), key)),
+    "accountDoesNotExist"
+  )

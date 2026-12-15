@@ -1,0 +1,67 @@
+module tests
+
+// Published examples, which hold the authority's checks and the client's requests to something neither
+// was written from.
+import avin.crypto.{PrivateKey, privateKeyFromDer}
+import avin.encoding.{fromBase64Url, fromHex}
+import dev.avinlang.json
+import dev.avinlang.json.{Json, Str}
+import dev.turbineserver.acme.{Challenge, Http01}
+
+// RFC 7515, appendix A.3: an ES256 key, and a JWS signed with it.
+private val RfcX = "f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU"
+private val RfcY = "x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0"
+private val RfcD = "jpsQnnGQmL-YBIffH1136cspYG6-0iY7X1fCE9-E9LI"
+private val RfcProtected = "eyJhbGciOiJFUzI1NiJ9"
+
+private val RfcPayload =
+  "eyJpc3MiOiJqb2UiLA0KICJleHAiOjEzMDA4MTkzODAsDQogImh0dHA6Ly9leGFtcGxlLmNvbS9pc19yb290Ijp0cnVlfQ"
+
+private val RfcSignature = "DtEhU3ljbEg8L38VWAfUAqOyKAM6-Xx-F4GawxaepmXFCgfTjDxw5djxLa8ISlSApmWQxfKTUJqPP3-Kg6NU1Q"
+
+private rfcJwk() -> Json =
+  Json.obj(("kty", Str("EC")), ("crv", Str("P-256")), ("x", Str(RfcX)), ("y", Str(RfcY)))
+
+// The private key, put into PKCS#8 by hand.
+private rfcKey() -> PrivateKey
+  val head = fromHex("308187020100301306072a8648ce3d020106082a8648ce3d030107046d306b0201010420").ok.get
+  val point = fromHex("a14403420004").ok.get ++ fromBase64Url(RfcX).ok.get ++ fromBase64Url(RfcY).ok.get
+  privateKeyFromDer(head ++ fromBase64Url(RfcD).ok.get ++ point).ok.get
+
+@test("the authority's check of a signature takes RFC 7515's ES256 example, and not one changed")
+rfcSignature()
+  val key = keyOf(rfcJwk()).ok.get
+  assert(es256Holds(key, RfcProtected, RfcPayload, RfcSignature))
+  assert(!es256Holds(key, RfcProtected, RfcPayload + "A", RfcSignature))
+  assert(!es256Holds(key, RfcProtected, RfcPayload, "E" + RfcSignature.drop(1)))
+
+@test("the authority's thumbprint is RFC 7638's for its example key")
+rfcThumbprint()
+  val modulus =
+    "0vx7agoebGcQSuuPiLJXZptN9nndrQmbXEps2aiAFbWhM78LhWx4cbbfAAtVT86zwu1RK7aPFFxuhDR1L6tSoc_BJECPebWKRXjBZCiFV4n3oknjhMstn64tZ_2W-5JsGY4Hc5n9yBXArwl93lqt7_RN5w6Cf0h4QyQ5v-65YGjQR0_FDW2QvzqY368QQMicAtaSqzs8KJZgnYb9c7d0zgdAZHzu6qMQvRL5hajrn1n91CbOpbISD08qNLyrdkt-bFTWhAI4vMQFh6WeZu0fM4lFd2NcRwr3XPksINHaQ-G_xBniIqbw0Ls1jF44-csFCur-kEgU8awapJzKnqDKgw"
+  val jwk = Json.obj(
+    ("kty", Str("RSA")),
+    ("n", Str(modulus)),
+    ("e", Str("AQAB")),
+    ("alg", Str("RS256")),
+    ("kid", Str("2011-04-29"))
+  )
+  assertEq(thumbprintOf(jwk), "NzbLsXh8uDCcd-6MNwXF4W_7noWXFZAfHkxZsRGC9Xs")
+
+@test("RFC 7515's key given to the client is the `jwk` of its new account, and then its `kid` alone")
+rfcKeyInHeaders()
+  val b = Bench(accountKey = rfcKey())
+  defer b.stop()
+  assert(b.obtain(["www.example.com"]).isOk)
+  val headers = b.authority.headers()
+  assertEq(headers(0)("jwk"), json.parse(s"{\"crv\":\"P-256\",\"kty\":\"EC\",\"x\":\"$RfcX\",\"y\":\"$RfcY\"}").ok.get)
+  assert(!headers(0).has("kid"))
+  for header in headers.drop(1)
+    assert(!header.has("jwk"))
+    assertEq(header("kid"), Str(b.authority.url + "/account/0"))
+
+@test("the page of an HTTP-01 challenge is where RFC 8555's example asks for it")
+rfcPath()
+  val token = "LoqXcYV8q5ONbJQxbmR7SCTNo3tiAXDfowyjxAjEuX0"
+  val c = Challenge(Http01, "example.org", token, token + ".9jg46WB3rR_AHD-EBXdN7cBkH1WOu0tA3M9fm21mqTI")
+  assertEq(c.path, "/.well-known/acme-challenge/LoqXcYV8q5ONbJQxbmR7SCTNo3tiAXDfowyjxAjEuX0")

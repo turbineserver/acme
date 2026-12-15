@@ -1,0 +1,297 @@
+module dev.turbineserver.acme
+
+// A client of the ACME protocol (RFC 8555), by which a program asks a certificate authority for a
+// certificate and shows that the names in it are its own. An `AcmeClient` speaks for one account key to
+// one authority: it registers the account, or finds it, and obtains certificates, each challenge the
+// authority sets answered through a `ChallengeResponder` the program gives.
+
+import avin.crypto.{EcP256Key, PrivateKey}
+
+import avin.crypto.x509.{
+  Certificate,
+  CertificateRequest,
+  DnsName,
+  InvalidName,
+  NoNames as NoSubjectNames,
+  SigningFailure,
+  certificateRequest,
+  certificatesFromPem
+}
+
+import avin.encoding.toBase64Url
+import avin.net.http.{Proxy, Response}
+import avin.net.tls.TlsClient
+import avin.time.{Duration, Instant, minutes, seconds}
+import dev.avinlang.json.{Arr, Bool, Json}
+
+// A certificate authority, known by the URL of its directory.
+data Authority(directory: string)
+
+// Let's Encrypt, whose certificates browsers trust, and its staging authority, whose certificates
+// nothing trusts and whose limits are far higher: the one to try a program against.
+val LetsEncrypt = Authority("https://acme-v02.api.letsencrypt.org/directory")
+val LetsEncryptStaging = Authority("https://acme-staging-v02.api.letsencrypt.org/directory")
+
+// An account with an authority: its URL, which names it in every request and is all that need be kept of
+// it beside its key, and the contacts the authority has for it.
+data Account(url: string, contacts: Vector[string] = Vector.empty[string]())
+
+// A certificate as an authority issued it, then the certificates that vouch for it, in order.
+data CertificateChain(certificates: Vector[Certificate])
+
+impl CertificateChain
+  // The certificate itself.
+  leaf -> Certificate = certificates(0)
+
+  // The last instant the certificate is valid.
+  notAfter -> Instant = leaf.notAfter
+
+  // The whole chain as PEM text, the certificate first, as a `TlsServer` takes it.
+  toPem() -> string = certificates.map(c -> c.toPem()).mkString("")
+
+// A client of `authority` for the account whose key is `accountKey`, a P-256 key.
+//
+// Each of its methods is one conversation with the authority, and reads its directory afresh; it has
+// `timeLimit` for the whole of it, the waiting included, and each request in it `requestTimeout`. A
+// responder's own time counts against the limit but is not cut short by it. While the authority has not
+// decided, it is asked again every `pollInterval`, or less often where it says so by `Retry-After`. A
+// response may be at most `maxResponseBytes` long, and no redirect is followed.
+//
+// The authority's certificate is checked against the machine's trusted authorities and those `tls` adds,
+// so `TlsClient().trust(root)` reaches a private authority; `proxy` says what proxy requests go by. An
+// authority reached by `https` is never spoken to in the clear, whatever URLs it gives.
+//
+// A client keeps nothing between calls and may be shared between threads. A limit or an interval that is
+// not positive traps.
+class AcmeClient(
+    val authority: Authority,
+    private val accountKey: PrivateKey,
+    val tls: TlsClient = TlsClient(),
+    val proxy: Proxy = Proxy(),
+    val timeLimit: Duration = minutes(5),
+    val requestTimeout: Duration = seconds(30),
+    val pollInterval: Duration = seconds(2),
+    val maxResponseBytes: long = 1048576
+): Sendable
+  for limit in [timeLimit, requestTimeout, pollInterval]
+    if limit <= Duration.Zero then fail(s"an ACME client's limit of $limit: it is more than zero")
+  if maxResponseBytes < 1 then fail(s"an ACME client's response limit of $maxResponseBytes bytes: it is at least one")
+
+  // The URL of the authority's terms of service, `None` where it has none.
+  termsOfService() -> Result[Option[string], AcmeError] = conversing(s -> termsOf(s))
+
+  // The account of the client's key, made where the authority has none for it. `contacts` are where the
+  // authority may write to, URLs such as `mailto:admin@example.com`, and may be none.
+  //
+  // `agreesToTerms` says that whoever runs the program has read the authority's terms of service and
+  // agrees to them. Where it is false and the authority has terms, no account is made and the answer is
+  // `TermsNotAgreed`, with their URL. An account the key already has is answered as it is, its contacts
+  // unchanged.
+  register(contacts: Vector[string], agreesToTerms: bool) -> Result[Account, AcmeError] = conversing(s ->
+    val terms = termsOf(s)?
+    if terms is Some(url) && !agreesToTerms then return Err(TermsNotAgreed(url))
+    s.begin("registering the account")
+    val agreed = if agreesToTerms then [("termsOfServiceAgreed", Bool(true))] else Vector.empty[(string, Json)]()
+    val contact = if contacts.isEmpty then Vector.empty[(string, Json)]() else [("contact", strings(contacts))]
+    askAccount(s, Json.obj((agreed ++ contact)*)))
+
+  // The account the authority already has for the client's key, `None` where it has none. No account is
+  // made and no terms are agreed to.
+  findAccount() -> Result[Option[Account], AcmeError] = conversing(s ->
+    s.begin("finding the account")
+    askAccount(s, Json.obj(("onlyReturnExisting", Bool(true)))) match
+      Ok(account) -> Ok(Some(account))
+      Err(Refused(problem, _)) if problem.isAcme("accountDoesNotExist") -> Ok(None)
+      Err(e) -> Err(e))
+
+  // A certificate for `names`, its key `certificateKey`, asked for by `account`, which `register` or
+  // `findAccount` answered. The names are DNS names, put in lower case and ASCII as
+  // `certificateRequest` does; a wildcard is refused, and so is the account's own key for the
+  // certificate's, before the authority is asked anything.
+  //
+  // For each name the authority does not already take as the account's, a challenge of the first of
+  // `responder`'s kinds that it offers is given to `responder.present`, every one of them before the
+  // authority is told to look at any. Every challenge presented is withdrawn before this answers,
+  // whatever it answers. Where the authority does not accept some of the names, `AuthorizationFailed`
+  // has all of those, so that they can be put right together.
+  //
+  // The certificate is checked to be for the names and the key asked for.
+  obtain(
+      account: Account,
+      certificateKey: PrivateKey,
+      names: Vector[string],
+      responder: ChallengeResponder
+  ) -> Result[CertificateChain, AcmeError]
+    for name in names
+      if name.startsWith("*") then return Err(WildcardName(name))
+    if certificateKey.publicKey.toDer() == accountKey.publicKey.toDer() then
+      return Err(UnusableKey("the certificate's key is the account's, and must be another"))
+    val request = requestFor(certificateKey, names)?
+    val wanted = dnsNamesOf(request)?
+    conversing(s -> issue(s, account.url, request, wanted, certificateKey, responder))
+
+  // What `body` makes of a new conversation, which is closed after it.
+  private conversing[T](body: (Session) -> Result[T, AcmeError]) -> Result[T, AcmeError]
+    if accountKey.kind != EcP256Key then
+      return Err(UnusableKey(s"the account's key is a ${accountKey.kind} key, and must be a P-256 one"))
+    val session = Session(self)
+    defer session.close()
+    body(session)
+
+private termsOf(s: Session) -> Result[Option[string], AcmeError] =
+  Ok(s.directory()?.meta.flatMap(m -> m.termsOfService))
+
+private strings(values: Vector[string]) -> Json = Arr(values.map(v -> Json.str(v)))
+
+// The account that posting `payload` to the authority's `newAccount` answers.
+private askAccount(s: Session, payload: Json) -> Result[Account, AcmeError]
+  val url = s.directory()?.newAccount
+  val response = s.post(url, payload.render, None)?
+  val at = locationOf(url, response)?
+  val doc = decoded[AccountDoc](url, response)?
+  if doc.status != "valid" then return Err(AccountNotValid(doc.status))
+  Ok(Account(at, doc.contact.getOrElse(Vector.empty[string]())))
+
+// The URL of what a response from `url` says was made.
+private locationOf(url: string, response: Response) -> Result[string, AcmeError] = response.header("Location") match
+  Some(at) -> Ok(at)
+  None -> Err(BadReply(url, "it has no Location"))
+
+// The request for a certificate of `key` for `names`.
+private requestFor(key: PrivateKey, names: Vector[string]) -> Result[CertificateRequest, AcmeError] =
+  certificateRequest(key, names).mapErr(e -> e match
+    InvalidName(name, reason) -> UnusableName(name, reason)
+    NoSubjectNames -> NoNames
+    SigningFailure(error) -> SigningFailed(error)
+    other -> UnusableKey(other.message))
+
+// The names `request` asks for, which are all to be DNS names.
+private dnsNamesOf(request: CertificateRequest) -> Result[Vector[string], AcmeError]
+  val found = Buffer[string]()
+  for name in request.names
+    name match
+      DnsName(text) -> found.addOne(text)
+      other -> return Err(UnusableName(other.toString(), "it is not a DNS name"))
+  Ok(found.toVector)
+
+// -- an order, from its making to its certificate -------------------------------------------------------
+
+private issue(
+    s: Session,
+    account: string,
+    request: CertificateRequest,
+    wanted: Vector[string],
+    key: PrivateKey,
+    responder: ChallengeResponder
+) -> Result[CertificateChain, AcmeError]
+  val newOrder = s.directory()?.newOrder
+  s.begin("making the order")
+  val identifiers = Arr(wanted.map(n -> Json.obj(("type", Json.str("dns")), ("value", Json.str(n)))))
+  val made = s.post(newOrder, Json.obj(("identifiers", identifiers)).render, Some(account))?
+  val at = locationOf(newOrder, made)?
+  var order = decoded[OrderDoc](newOrder, made)?
+  if order.status == "pending"
+    authorize(s, account, order.authorizations, wanted, responder)?
+    s.begin("waiting for the order to be ready")
+    order = s.poll[OrderDoc](at, account, o -> o.status != "pending")?
+  if order.status == "ready"
+    s.begin("waiting for the certificate to be made")
+    val csr = Json.obj(("csr", Json.str(toBase64Url(request.toDer()))))
+    val response = s.post(order.finalize, csr.render, Some(account))?
+    order = decoded[OrderDoc](order.finalize, response)?
+    if !isFinished(order)
+      s.pause(response)?
+      order = s.poll[OrderDoc](at, account, isFinished)?
+  elif !isFinished(order) then order = s.poll[OrderDoc](at, account, isFinished)?
+  if order.status == "invalid" then return Err(OrderFailed(order.error match
+    Some(doc) -> problemOf(doc)
+    None -> Problem("about:blank", "the order is invalid")))
+  val from = order.certificate match
+    Some(url) -> url
+    None -> return Err(BadReply(at, "a valid order has no certificate"))
+  s.begin("downloading the certificate")
+  val response = s.read(from, account, "application/pem-certificate-chain")?
+  val certificates = certificatesFromPem(response.text).mapErr(e -> BadReply(from, e.message))?
+  checkLeaf(certificates(0), wanted, key)?
+  Ok(CertificateChain(certificates))
+
+private isFinished(order: OrderDoc) -> bool = order.status == "valid" || order.status == "invalid"
+
+// Checks that `leaf` is for `key` and for every name of `wanted`.
+private checkLeaf(leaf: Certificate, wanted: Vector[string], key: PrivateKey) -> Result[unit, AcmeError]
+  leaf.publicKey match
+    Ok(public) if public.toDer() == key.publicKey.toDer() -> ()
+    _ -> return Err(WrongCertificate("it is for another key"))
+  val has = leaf.dnsNames.map(n -> n.toLower)
+  wanted.find(n -> !has.contains(n)) match
+    Some(missing) -> Err(WrongCertificate(s"it is not for $missing"))
+    None -> Ok(())
+
+// -- authorizations ---------------------------------------------------------------------------------------
+
+// An authorization being decided: its URL, its challenge's, and what is shown for it.
+private data Waiting(url: string, challengeUrl: string, challenge: Challenge)
+
+// Has the authority accept every authorization of `urls`, each for one of the names `wanted`, what is
+// presented for them withdrawn at the end.
+private authorize(
+    s: Session,
+    account: string,
+    urls: Vector[string],
+    wanted: Vector[string],
+    responder: ChallengeResponder
+) -> Result[unit, AcmeError]
+  s.begin("presenting the challenges")
+  val presented = Buffer[Challenge]()
+  defer
+    for challenge in presented do responder.withdraw(challenge)
+  val waiting = Buffer[Waiting]()
+  val failed = Buffer[FailedName]()
+  for url in urls
+    val doc = decoded[AuthorizationDoc](url, s.read(url, account)?)?
+    val name = doc.identifier.value.toLower
+    if doc.identifier.kind != "dns" || !wanted.contains(name) then
+      return Err(BadReply(url, s"it authorizes `$name`, which was not asked for"))
+    doc.status match
+      "valid" -> ()
+      "pending" ->
+        val (at, challenge) = chosen(s, url, name, doc.challenges, responder.kinds)?
+        presented.addOne(challenge)
+        responder.present(challenge).mapErr(reason -> NotPresented(name, reason))?
+        waiting.addOne(Waiting(url, at, challenge))
+      _ -> failed.addOne(FailedName(name, problemIn(doc, None)))
+  if failed.nonEmpty then return Err(AuthorizationFailed(failed.toVector))
+  s.begin("telling the authority to look")
+  for w in waiting do s.post(w.challengeUrl, "{}", Some(account))?
+  s.begin("waiting for the authority to look")
+  for w in waiting
+    s.poll[AuthorizationDoc](w.url, account, a -> a.status != "pending") match
+      Ok(doc) ->
+        if doc.status != "valid" then failed.addOne(
+          FailedName(w.challenge.name, problemIn(doc, Some(w.challenge.kind)))
+        )
+      // What is already known to be refused says more than that the rest could not be learned.
+      Err(e) -> return Err(if failed.isEmpty then e else AuthorizationFailed(failed.toVector))
+  if failed.isEmpty then Ok(()) else Err(AuthorizationFailed(failed.toVector))
+
+// The challenge of `offered` for `name` of the first of `kinds` there is, and its URL.
+private chosen(
+    s: Session,
+    url: string,
+    name: string,
+    offered: Vector[ChallengeDoc],
+    kinds: Vector[ChallengeKind]
+) -> Result[(string, Challenge), AcmeError]
+  for kind in kinds
+    if offered.find(c -> c.kind == kind.name) is Some(doc)
+      val token = doc.token.getOrElse("")
+      if !isBase64Url(token) then return Err(BadReply(url, s"the ${kind.name} challenge has no usable token"))
+      return Ok((doc.url, Challenge(kind, name, token, s.keyAuthorization(token))))
+  Err(NoUsableChallenge(name, offered.map(c -> c.kind)))
+
+// Why `doc` was not accepted: the error of its challenge of `kind`, else of any of them.
+private problemIn(doc: AuthorizationDoc, kind: Option[ChallengeKind]) -> Problem
+  val answered = doc.challenges.filter(c -> kind.exists(k -> k.name == c.kind))
+  (answered ++ doc.challenges).flatMap(c -> c.error).headOption match
+    Some(found) -> problemOf(found)
+    None -> Problem("about:blank", s"the authorization is ${doc.status}")

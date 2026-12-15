@@ -1,0 +1,58 @@
+module tests
+
+// The README's example: compiled whole, its `main` never run, since it would ask a real authority; and
+// its responder and its function run against the tests' own.
+import avin.crypto.{EcP256Key, PrivateKey, generatePrivateKey}
+import avin.net.http
+import avin.net.http.{Handler, Response}
+import avin.threads.Mutex
+
+import dev.turbineserver.acme.{
+  AcmeClient, AcmeError, Authority, CertificateChain, Challenge, ChallengeKind, ChallengeResponder, Http01,
+  LetsEncryptStaging
+}
+
+// Shows HTTP-01 challenges: each one's page, by its path.
+class Pages(): ChallengeResponder
+  private val shown = Mutex(Vector.empty[(string, string)]())
+
+  override kinds -> Vector[ChallengeKind] = [Http01]
+
+  override present(challenge: Challenge) -> Result[unit, string]
+    _ = shown.update(all -> all :+ (challenge.path, challenge.keyAuthorization))
+    Ok(())
+
+  override withdraw(challenge: Challenge)
+    _ = shown.update(all -> all.filter(p -> p.0 != challenge.path))
+
+  // The handler to serve on port 80 of every name.
+  handler() -> Handler
+    val pages = shown
+    r -> pages.get().find(p -> p.0 == r.path) match
+      Some((_, text)) -> Response.text(200, text)
+      None -> Response.text(404, "Not Found")
+
+certificateFor(client: AcmeClient, key: PrivateKey, pages: Pages) -> Result[CertificateChain, AcmeError]
+  val account = client.register(["mailto:admin@example.com"], agreesToTerms = true)?
+  client.obtain(account, key, ["example.com", "www.example.com"], pages)
+
+readmeMain()
+  val pages = Pages()
+  val server = http.serve("0.0.0.0", 80, pages.handler()).ok.get
+  defer server.shutdown()
+  val client = AcmeClient(LetsEncryptStaging, generatePrivateKey(EcP256Key))
+  certificateFor(client, generatePrivateKey(EcP256Key), pages) match
+    Ok(chain) -> println(s"a certificate until ${chain.notAfter}:\n${chain.toPem()}")
+    Err(e) -> eprintln(e.toString())
+
+@test("the README's responder shows a page while its challenge is presented, and obtains a certificate")
+readmeServed()
+  val pages = Pages()
+  val server = http.serve("127.0.0.1", 0, pages.handler()).ok.get
+  defer server.shutdown()
+  val authority = FakeAuthority(Plan(), s"http://127.0.0.1:${server.port()}", _ -> None)
+  defer authority.stop()
+  val client = AcmeClient(Authority(authority.directory), generatePrivateKey(EcP256Key))
+  val chain = certificateFor(client, generatePrivateKey(EcP256Key), pages).ok.get
+  assertEq(chain.leaf.dnsNames, ["example.com", "www.example.com"])
+  assert(LetsEncryptStaging.directory.startsWith("https://"))

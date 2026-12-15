@@ -1,0 +1,368 @@
+module tests
+
+// What goes wrong, and what it is answered as; whatever it is, no challenge is left presented.
+import avin.crypto.{EcP256Key, Ed25519Key, generatePrivateKey}
+import avin.crypto.x509.selfSigned
+import avin.net.http.{BadUrl, Io, Response, TooLarge}
+import avin.net.tls.{TlsClient, TlsServer}
+import avin.threads.{sleep, withTimeout}
+import avin.time.{Duration, millis, monotonic, seconds}
+
+import dev.turbineserver.acme.{
+  Account, AccountNotValid, AcmeClient, AcmeError, Authority, AuthorizationFailed, BadReply, Challenge, ChallengeKind,
+  ChallengeResponder, Http01, HttpFailed, InsecureUrl, NoNames, NoUsableChallenge, NotPresented, OrderFailed, Problem,
+  RateLimited, Refused, TimeLimitPassed, TlsAlpn01, UnusableKey, UnusableName, WildcardName, WrongCertificate
+}
+
+private val Acme = "urn:ietf:params:acme:error:"
+
+// A plan answering `response` to every request for `path`.
+private answering(path: string, response: @sendable () -> Response) -> Plan =
+  Plan(intercept = (p, _) -> if p == path then Some(response()) else None)
+
+// The error of obtaining a certificate for `www.example.com` by `plan`, after which whatever was
+// presented must have been withdrawn.
+private errorOf(plan: Plan) -> AcmeError
+  val b = Bench(plan)
+  defer b.stop()
+  val error = b.obtain(["www.example.com"]).err.get
+  assert(b.site.events().isEmpty || b.site.isTidy())
+  error
+
+@test("a refused nonce is replaced and the request signed again")
+badNonceRetried()
+  val b = Bench(
+    Plan(intercept = (p, n) -> if p == "/order" && n <= 3 then Some(problem(400, "badNonce", "stale")) else None)
+  )
+  defer b.stop()
+  assert(b.obtain(["www.example.com"]).isOk)
+  assertEq(b.authority.count("POST /order"), 4)
+  // The nonce each refusal brought was used, with none asked for between.
+  assertEq(b.authority.count("HEAD /nonce"), 2)
+
+@test("a nonce refused every time is given up on")
+badNonceBounded()
+  val b = Bench(answering("/order", () -> problem(400, "badNonce", "stale")))
+  defer b.stop()
+  b.obtain(["www.example.com"]) match
+    Err(Refused(p, None)) -> assert(p.isAcme("badNonce"))
+    other -> fail(s"answered $other")
+  assertEq(b.authority.count("POST /order"), 6)
+
+@test("a rate limit is told apart and carries how long to wait")
+rateLimited()
+  errorOf(answering("/order", () -> problem(429, "rateLimited", "too many").withHeader("Retry-After", "120"))) match
+    RateLimited(p, after) ->
+      assertEq(p, Problem(Acme + "rateLimited", "too many", Some(429)))
+      assertEq(after, Some(seconds(120)))
+    other -> fail(s"answered $other")
+
+@test("a rate limit with no wait, and a 429 with no problem document, are rate limits")
+rateLimitedBare()
+  assert(errorOf(answering("/order", () -> problem(403, "rateLimited", "no"))) is RateLimited(_, None))
+  assertEq(
+    errorOf(answering("/order", () -> Response.text(429, "slow down"))),
+    RateLimited(Problem("about:blank", "HTTP 429 Too Many Requests", Some(429)), None)
+  )
+
+@test("another refusal carries its problem document, a Retry-After where it has one, and a page its status")
+refusals()
+  assertEq(
+    errorOf(answering("/order", () -> problem(403, "unauthorized", "no"))),
+    Refused(Problem(Acme + "unauthorized", "no", Some(403)), None)
+  )
+  assertEq(
+    errorOf(answering("/order", () -> Response.html(503, "<h1>busy</h1>").withHeader("Retry-After", "5"))),
+    Refused(Problem("about:blank", "HTTP 503 Service Unavailable", Some(503)), Some(seconds(5)))
+  )
+
+@test("a name not accepted has the authority's problem, its subproblems by name, and the challenge is withdrawn")
+notAuthorized()
+  val found = s"""
+    {"type": "${Acme}dns", "detail": "look-up failed", "status": 400, "subproblems": [
+      {"type": "${Acme}caa", "detail": "forbidden", "identifier": {"type": "dns", "value": "b.example"}}]}
+    """
+  val b = Bench(Plan(refused = [("b.example", found)], polls = 1))
+  defer b.stop()
+  val error = b.obtain(["a.example", "b.example"]).err.get
+  error match
+    AuthorizationFailed(names) ->
+      assertEq(names.map(n -> n.name), ["b.example"])
+      val sub = Problem(Acme + "caa", "forbidden", None, Some("b.example"))
+      assertEq(names(0).problem, Problem(Acme + "dns", "look-up failed", Some(400), None, [sub]))
+    other -> fail(s"answered $other")
+  assertEq(
+    error.toString(),
+    "the authority did not accept b.example (dns: look-up failed (b.example: caa: forbidden))"
+  )
+  assertEq(b.site.events().length, 4)
+  assert(b.site.isTidy())
+
+@test("every name not accepted is in the one error")
+severalNotAuthorized()
+  val b = Bench(Plan(refused = [("a.example", "{\"detail\":\"one\"}"), ("c.example", "{\"detail\":\"two\"}")]))
+  defer b.stop()
+  b.obtain(["a.example", "b.example", "c.example"]) match
+    Err(AuthorizationFailed(names)) ->
+      assertEq(names.map(n -> (n.name, n.problem.detail)), [("a.example", "one"), ("c.example", "two")])
+    other -> fail(s"answered $other")
+  assert(b.site.isTidy())
+
+@test("a challenge that cannot be presented ends the request, and is withdrawn with those before it")
+notPresented()
+  val b = Bench(broken = "b.example")
+  defer b.stop()
+  assertEq(
+    b.obtain(["a.example", "b.example", "c.example"]).err,
+    Some(NotPresented("b.example", "the disk is full"))
+  )
+  assertEq(b.site.events().length, 4)
+  assert(b.site.isTidy())
+  assertEq(b.authority.count("POST /challenge/0/http-01"), 0)
+
+@test("a challenge the authority will not look at is withdrawn")
+challengeRefused()
+  val error = errorOf(answering("/challenge/0/http-01", () -> problem(500, "serverInternal", "broken")))
+  assertEq(error, Refused(Problem(Acme + "serverInternal", "broken", Some(500)), None))
+
+@test("a certificate refused after the names were accepted leaves nothing presented")
+finalizeRefused()
+  assert(errorOf(answering("/finalize/0", () -> problem(400, "badCSR", "weak"))) is Refused(_, None))
+
+@test("an order the authority gives up on has its error")
+orderFailed()
+  val order = s"""
+    {"status": "invalid", "authorizations": [], "finalize": "http://x.example/",
+      "error": {"type": "${Acme}caa", "detail": "forbidden"}}
+    """
+  assertEq(
+    errorOf(answering("/finalize/0", () -> Response.json(200, order))),
+    OrderFailed(Problem(Acme + "caa", "forbidden"))
+  )
+
+@test("no challenge the responder can show is an error naming those offered")
+noUsableChallenge()
+  val b = Bench(Plan(offers = ["dns-01", "http-01"]), kinds = [TlsAlpn01])
+  defer b.stop()
+  assertEq(b.obtain(["a.example"]).err, Some(NoUsableChallenge("a.example", ["dns-01", "http-01"])))
+  assertEq(b.site.events(), [])
+
+@test("replies that are not ACME's are errors naming the URL and what is wrong")
+badReplies()
+  for path in ["/directory", "/order", "/authorization/0", "/finalize/0", "/certificate/0"]
+    val b = Bench(Plan(intercept = (p, n) ->
+      // The directory's first reading is the registration's.
+      if p == path && (p != "/directory" || n > 1) then Some(
+        Response.json(200, "{\"status\": ").withHeader("Location", "http://127.0.0.1/order/0")
+      )
+      else None))
+    defer b.stop()
+    b.obtain(["www.example.com"]) match
+      Err(BadReply(url, _)) -> assertEq(url, b.authority.url + path)
+      other -> fail(s"$path answered $other")
+    assert(b.site.events().isEmpty || b.site.isTidy())
+
+@test("an account or an order with no Location, and a nonce that is none, are bad replies")
+missingHeaders()
+  val b = Bench(answering("/account", () -> Response.json(201, "{}")))
+  defer b.stop()
+  assertEq(
+    b.client.register([], agreesToTerms = true),
+    Err(BadReply(b.authority.url + "/account", "it has no Location"))
+  )
+  val order = "{\"status\": \"ready\", \"authorizations\": [], \"finalize\": \"http://127.0.0.1/\"}"
+  assert(errorOf(answering("/order", () -> Response.json(201, order))) is BadReply(_, "it has no Location"))
+  val c = Bench(answering("/nonce", () -> Response.empty(200).withHeader("Replay-Nonce", "not a nonce")))
+  defer c.stop()
+  assertEq(c.client.findAccount(), Err(BadReply(c.authority.url + "/nonce", "it has no usable Replay-Nonce")))
+
+// A responder that says it shows what it does not.
+private class Silent(val kinds: Vector[ChallengeKind]): ChallengeResponder
+  override present(challenge: Challenge) -> Result[unit, string] = Ok(())
+  override withdraw(challenge: Challenge) = ()
+
+@test("a challenge said to be shown and not is found out by the authority, of either kind")
+notShown()
+  for kind in [Http01, TlsAlpn01]
+    val b = Bench()
+    defer b.stop()
+    b.client.obtain(b.register(), b.certificateKey, ["www.example.com"], Silent([kind])) match
+      Err(AuthorizationFailed(names)) -> assert(names(0).problem.isAcme("incorrectResponse"))
+      other -> fail(s"answered $other")
+
+@test("an authorization for a name not asked for, and a token that could leave its path, are not presented")
+hostileAuthorizations()
+  val other = "{\"identifier\":{\"type\":\"dns\",\"value\":\"other.example\"},\"status\":\"pending\",\"challenges\":[]}"
+  assert(errorOf(answering("/authorization/0", () -> Response.json(200, other))) is BadReply(_, _))
+  val escaping = """
+    {"identifier": {"type": "dns", "value": "www.example.com"}, "status": "pending",
+      "challenges": [{"type": "http-01", "url": "http://127.0.0.1/", "token": "../../etc/passwd"}]}
+    """
+  val b = Bench(answering("/authorization/0", () -> Response.json(200, escaping)))
+  defer b.stop()
+  assert(b.obtain(["www.example.com"]) is Err(BadReply(_, _)))
+  assertEq(b.site.events(), [])
+
+@test("a response over the size limit is refused")
+oversized()
+  val b = Bench(
+    answering("/order", () -> Response.json(201, "{\"padding\":\"" + "x".repeat(200000) + "\"}")),
+    maxResponseBytes = 100000
+  )
+  defer b.stop()
+  b.obtain(["www.example.com"]) match
+    Err(HttpFailed(url, TooLarge(_))) -> assertEq(url, b.authority.url + "/order")
+    other -> fail(s"answered $other")
+
+@test("an http URL from an https authority is not asked for, in its directory or in an order")
+insecureUrls()
+  val site = Site()
+  defer site.stop()
+  val key = generatePrivateKey(EcP256Key)
+  val root = selfSigned(key, ["127.0.0.1"]).ok.get.toPem()
+  val directory = """
+    {"newNonce": "http://plain.example/nonce", "newAccount": "https://127.0.0.1/a",
+      "newOrder": "https://127.0.0.1/o"}
+    """
+  val order = """
+    {"status": "pending", "authorizations": ["http://plain.example/authorization"],
+      "finalize": "https://127.0.0.1/f"}
+    """
+  val intercept: @sendable (string, int) -> Option[Response] = (p, n) ->
+    if p == "/order" then Some(Response.json(201, order).withHeader("Location", "https://127.0.0.1/order/0"))
+    elif p == "/directory" && n == 3 then Some(Response.json(200, directory))
+    else None
+  val tls = TlsServer.of(root, key.toPem()).ok.get
+  val authority = FakeAuthority(Plan(intercept = intercept), site.url, site.certificates(), Some(tls))
+  defer authority.stop()
+  val client = AcmeClient(
+    Authority(authority.directory),
+    generatePrivateKey(EcP256Key),
+    tls = TlsClient().trust(root)
+  )
+  val account = client.register([], agreesToTerms = true).ok.get
+  val certificateKey = generatePrivateKey(EcP256Key)
+  assertEq(
+    client.obtain(account, certificateKey, ["www.example.com"], site).err,
+    Some(InsecureUrl("http://plain.example/authorization"))
+  )
+  assertEq(client.findAccount().err, Some(InsecureUrl("http://plain.example/nonce")))
+
+@test("a wildcard, an address, a name that is none and no names are refused before the authority is asked")
+unusableNames()
+  val b = Bench()
+  defer b.stop()
+  val account = Account(b.authority.url + "/account/0")
+  val ask = (names: Vector[string]) -> b.client.obtain(account, b.certificateKey, names, b.site).err.get
+  assertEq(ask(["www.example.com", "*.example.com"]), WildcardName("*.example.com"))
+  assert(ask(["192.0.2.1"]) is UnusableName("192.0.2.1", _))
+  assert(ask(["under_score.example"]) is UnusableName("under_score.example", _))
+  assertEq(ask([]), NoNames)
+  assertEq(b.authority.log(), [])
+
+@test("the account's key for the certificate, and an account key of another kind, are refused before asking")
+unusableKeys()
+  val b = Bench()
+  defer b.stop()
+  val account = Account(b.authority.url + "/account/0")
+  assert(b.client.obtain(account, b.accountKey, ["www.example.com"], b.site) is Err(UnusableKey(_)))
+  val other = AcmeClient(Authority(b.authority.directory), generatePrivateKey(Ed25519Key))
+  assert(other.findAccount() is Err(UnusableKey(_)))
+  assertEq(b.authority.log(), [])
+
+@test("a certificate for another key or without a name asked for is not answered")
+wrongCertificates()
+  assertEq(errorOf(Plan(otherKey = true)), WrongCertificate("it is for another key"))
+  assertEq(
+    errorOf(Plan(otherNames = Some(["else.example"]))),
+    WrongCertificate("it is not for www.example.com")
+  )
+
+@test("an account that is no longer valid is an error")
+accountNotValid()
+  val b = Bench(
+    answering("/account", () -> Response.json(200, "{\"status\":\"deactivated\"}").withHeader("Location", "http://a/1"))
+  )
+  defer b.stop()
+  assertEq(b.client.findAccount(), Err(AccountNotValid("deactivated")))
+
+@test("an account the authority does not know is its refusal")
+unknownAccount()
+  val b = Bench()
+  defer b.stop()
+  b.client.obtain(Account(b.authority.url + "/account/7"), b.certificateKey, ["www.example.com"], b.site) match
+    Err(Refused(p, None)) -> assert(p.isAcme("accountDoesNotExist"))
+    other -> fail(s"answered $other")
+
+@test("the time limit ends a wait that never would, the challenge withdrawn")
+timeLimit()
+  val b = Bench(Plan(polls = 1000000), timeLimit = seconds(1))
+  defer b.stop()
+  val account = b.register()
+  val start = monotonic()
+  assertEq(
+    b.client.obtain(account, b.certificateKey, ["www.example.com"], b.site).err,
+    Some(TimeLimitPassed("waiting for the authority to look"))
+  )
+  assert(millis(900) <= monotonic() - start < seconds(5))
+  assert(b.site.isTidy())
+
+@test("a wait that would pass the time limit is not begun")
+waitTooLong()
+  val b = Bench(Plan(polls = 1, retryAfter = Some("3600")))
+  defer b.stop()
+  val start = monotonic()
+  assertEq(b.obtain(["www.example.com"]).err, Some(TimeLimitPassed("waiting for the authority to look")))
+  assert(monotonic() - start < seconds(10))
+  assert(b.site.isTidy())
+
+@test("a request with no answer ends at its own timeout, and at the time limit where that is sooner")
+slowAnswers()
+  val plan = Plan(intercept = (p, _) ->
+    if p == "/order" then sleep(seconds(3))
+    None)
+  val b = Bench(plan, requestTimeout = millis(300))
+  defer b.stop()
+  b.obtain(["www.example.com"]) match
+    Err(HttpFailed(url, Io(_))) -> assertEq(url, b.authority.url + "/order")
+    other -> fail(s"answered $other")
+  val c = Bench(plan, timeLimit = millis(300))
+  defer c.stop()
+  assertEq(c.obtain(["www.example.com"]).err, Some(TimeLimitPassed("making the order")))
+
+@test("a caller that cancels leaves nothing presented")
+cancelled()
+  val b = Bench(Plan(polls = 1000000))
+  defer b.stop()
+  val account = b.register()
+  val ended = withTimeout(
+    millis(500),
+    _ -> b.client.obtain(account, b.certificateKey, ["www.example.com"], b.site).isOk
+  )
+  assertEq(ended, None)
+  assert(b.site.isTidy())
+
+@test("an authority that is not there, and a directory that is no URL, are failures of the request")
+unreachable()
+  val b = Bench()
+  b.stop()
+  assert(b.client.findAccount() is Err(HttpFailed(_, Io(_))))
+  val client = AcmeClient(Authority("not a url"), generatePrivateKey(EcP256Key))
+  assert(client.findAccount() is Err(HttpFailed("not a url", BadUrl(_))))
+
+@test("no error shows a private key")
+noSecrets()
+  val b = Bench(Plan(refused = [("www.example.com", "{\"detail\":\"no\"}")]))
+  defer b.stop()
+  val refused = b.obtain(["www.example.com"])
+  val sameKey = b.client.obtain(Account("x"), b.accountKey, ["a.example"], b.site)
+  val shown = s"$refused ${refused.err.get} $sameKey ${sameKey.err.get}"
+  assert(!shown.contains("PRIVATE"))
+  assert(!shown.contains(b.accountKey.toPem().split("\n")(1)))
+
+@test("a limit that is not positive traps", should_trap: "it is more than zero")
+limitsChecked() = _ = AcmeClient(
+  Authority("https://a.example/"),
+  generatePrivateKey(EcP256Key),
+  timeLimit = Duration.Zero
+)

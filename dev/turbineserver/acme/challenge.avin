@@ -1,0 +1,60 @@
+module dev.turbineserver.acme
+
+// How an authority is shown that a name is the program's: the challenge it sets, and the responder a
+// program answers it with.
+
+import avin.crypto.PrivateKey
+import avin.crypto.x509.{Certificate, X509Error, acmeIdentifier, selfSigned}
+
+// A way an authority checks that whoever asks for a name controls it.
+data ChallengeKind
+  // The authority asks the name for a page, over plain HTTP on port 80 (RFC 8555 § 8.3).
+  Http01
+  // The authority makes a TLS connection to the name, on port 443, offering only the protocol
+  // `acme-tls/1`, and looks at the certificate it is presented (RFC 8737).
+  TlsAlpn01
+
+impl ChallengeKind
+  // The kind's name in ACME: `http-01` or `tls-alpn-01`.
+  name -> string = self match
+    Http01 -> "http-01"
+    TlsAlpn01 -> "tls-alpn-01"
+
+impl Display for ChallengeKind
+  display(out: Writer, spec: FormatSpec) = out.writeField(name, spec)
+
+// What must be shown for `name`, a DNS name in ASCII and lower case, until the challenge is withdrawn.
+// The `token` is the authority's, of letters, digits, `-` and `_` alone, so it is safe in a path or a
+// file's name; the `keyAuthorization` is the token, a dot, and the account key's thumbprint. Neither is
+// a secret.
+//
+// For `Http01`, a `GET` of `path` on the name is answered `200` with `keyAuthorization` for its body.
+// For `TlsAlpn01`, a TLS client that asks for the name and offers `acme-tls/1` is presented
+// `certificate(key)`, and that protocol is chosen.
+data Challenge(kind: ChallengeKind, name: string, token: string, keyAuthorization: string)
+
+impl Challenge
+  // The path an `http-01` challenge is asked for at, `/.well-known/acme-challenge/` and the token.
+  path -> string = "/.well-known/acme-challenge/" + token
+
+  // The certificate that answers a `tls-alpn-01` challenge: for the name alone, signed by `key` itself,
+  // and holding the key authorization's digest. `key` is any key but the account's; one made for the
+  // challenge and dropped after it does well.
+  certificate(key: PrivateKey) -> Result[Certificate, X509Error] =
+    selfSigned(key, [name], extensions = [acmeIdentifier(keyAuthorization)])
+
+// Shows what an authority asks to see. One responder may answer challenges of one kind or of both, for
+// several names at a time, each by its own token.
+trait ChallengeResponder
+  // The kinds it can show, the one it prefers first.
+  kinds -> Vector[ChallengeKind]
+
+  // Begins showing `challenge`. Once it answers `Ok` the authority is told to look, so what it shows is
+  // by then reachable from outside. An `Err` says why it cannot be shown, and ends the request for the
+  // certificate.
+  present(challenge: Challenge) -> Result[unit, string]
+
+  // Stops showing `challenge`, the authority having looked or the request having ended. It is called
+  // once for each challenge `present` was given, also where `present` failed, the authority refused, the
+  // time ran out or the thread was cancelled.
+  withdraw(challenge: Challenge)

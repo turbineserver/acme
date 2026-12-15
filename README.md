@@ -248,6 +248,22 @@ Every failure is an `AcmeError`, to match on or to show. Among them:
 
 No error holds a private key.
 
+## Checking against Pebble
+
+`avin test` needs no authority. `checks/pebble` checks `AutoCertificates` end to end against
+[Pebble](https://github.com/letsencrypt/pebble), Let's Encrypt's test authority, which validates every
+challenge for real: a certificate over `tls-alpn-01`, one over `http-01` through `answering` and
+`redirecting`, each presented to a TLS client, both taken up from a `DirectoryStorage` by a second start
+with no new order, and one of 90 seconds renewed. Unpack a Pebble release's `pebble` and
+`pebble-challtestsrv` into one directory and run
+
+```sh
+checks/pebble/run.sh <that directory>
+```
+
+It downloads nothing, binds to 127.0.0.1 alone (ports 14000, 15000, 8053, 8055, 15443 and 15080), stops
+what it started by PID and prints `PASS: acme against pebble`.
+
 ## What it does not do
 
 The client keeps nothing and serves nothing; `AutoCertificates` does both. Neither answers a DNS-01

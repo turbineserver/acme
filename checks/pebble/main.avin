@@ -1,0 +1,217 @@
+// Automatic certificates checked end to end against Pebble, Let's Encrypt's test authority, which
+// validates every challenge for real. `run.sh` beside it starts Pebble and its DNS server on this
+// machine's loopback and runs this program twice:
+//
+//     obtain <directory URL> <API root> <issuing root> <storage dir>
+//     renew  <directory URL> <API root> <issuing root> <storage dir>
+//
+// `obtain` gets a certificate over `tls-alpn-01`, another over `http-01`, checks that a TLS client is
+// presented each, and starts again on the same storage to see them taken up with no new order. `renew`
+// runs against an authority whose certificates live a minute or two, and waits for one to be renewed.
+// The API root is the one the authority's directory is served under; the issuing root is the one its
+// certificates lead to. The names resolve to 127.0.0.1 by Pebble's DNS server, which also decides the
+// ports Pebble validates on, `TlsPort` and `HttpPort`.
+import avin.crypto.PrivateKey
+import avin.crypto.x509.{Certificate, certificatesFromPem}
+import avin.fs
+import avin.net.TcpStream
+import avin.net.http
+import avin.net.tls.{TlsClient, TlsStream}
+import avin.process.Command
+import avin.threads.{Atomic, sleep}
+import avin.time.{Duration, Instant, now, seconds}
+
+import dev.turbineserver.acme.{
+  AcmeClient, Authority, AutoCertificates, CertificateEvent, ChallengeKind, DirectoryStorage, Http01, Obtained,
+  TlsAlpn01, logEvent
+}
+
+import dev.turbineserver.turbine.{RouteTable, get, router}
+
+private val TlsPort = 15443
+private val HttpPort = 15080
+private val AlpnName = "alpn.acme-check.test"
+private val HttpName = "http.acme-check.test"
+
+// What every phase is given.
+private data Setup(authority: Authority, apiRoot: string, issuingRoot: string, storageDir: string)
+
+// The events every instance tells, and how many clients of the authority it made: one for each order.
+private class Seen: Sendable
+  val events = Atomic(Vector.empty[CertificateEvent]())
+  val clients = Atomic(0)
+
+  record(event: CertificateEvent)
+    logEvent(event)
+    println(s"  event: $event")
+    _ = events.update(es -> es :+ event)
+
+  obtained(name: string) -> int = events.load().filter(e -> e match
+    Obtained(n, _) -> n == name
+    _ -> false).length
+
+main(args: Vector[string]) -> int
+  if args.length != 5
+    eprintln("usage: check obtain|renew <directory URL> <API root PEM> <issuing root PEM> <storage dir>")
+    return 2
+  val roots = fs.readText(args(2)).flatMap(api -> fs.readText(args(3)).map(issuing -> (api, issuing)))
+  val (apiRoot, issuingRoot) = roots match
+    Ok(found) -> found
+    Err(e) ->
+      eprintln(s"FAIL: ${e.message}")
+      return 1
+  val setup = Setup(Authority(args(1)), apiRoot, issuingRoot, args(4))
+  val result = args(0) match
+    "obtain" -> obtain(setup)
+    "renew" -> renew(setup)
+    other -> Err(s"no phase `$other`: it is `obtain` or `renew`")
+  result match
+    Ok(_) ->
+      println(s"PASS ${args(0)}")
+      0
+    Err(reason) ->
+      eprintln(s"FAIL ${args(0)}: $reason")
+      1
+
+private site() -> RouteTable
+  val routes = router
+    get("/", () -> "Hello over https")
+  routes.compile().ok.get
+
+// Certificates for `names` from the authority, answering `kinds`, looked at every two seconds.
+private certificates(
+    setup: Setup,
+    seen: Seen,
+    names: Vector[string],
+    kinds: Vector[ChallengeKind]
+) -> AutoCertificates =
+  AutoCertificates(
+    names,
+    "",
+    DirectoryStorage(setup.storageDir),
+    agreesToTerms = true,
+    authority = setup.authority,
+    kinds = kinds,
+    onEvent = e -> seen.record(e),
+    clientOf = (authority: Authority, key: PrivateKey) ->
+      _ = seen.clients.add(1)
+      AcmeClient(authority, key, tls = TlsClient().trust(setup.apiRoot)),
+    interval = seconds(2),
+    startDelay = seconds(1)
+  )
+
+private obtain(setup: Setup) -> Result[unit, string]
+  val seen = Seen()
+  val table = site()
+
+  println(s"1. tls-alpn-01: a certificate for $AlpnName, the challenge answered on port $TlsPort")
+  val alpn = certificates(setup, seen, [AlpnName], [TlsAlpn01])
+  alpn.start()?
+  val alpnServer = alpn.serve(table, "127.0.0.1", TlsPort).mapErr(e -> e.message)?
+  waitFor(s"a certificate for $AlpnName", seconds(60), () -> seen.obtained(AlpnName) == 1)?
+  println(s"3. a TLS client is presented the certificate stored for $AlpnName")
+  presented(setup, AlpnName)?
+  alpnServer.shutdown()
+  alpn.stop()?
+
+  println(
+    s"2. http-01: a certificate for $HttpName, the challenge answered by `answering(redirecting)` on port $HttpPort"
+  )
+  val byHttp = certificates(setup, seen, [HttpName], [Http01])
+  byHttp.start()?
+  val port80 = http.serve("127.0.0.1", HttpPort, byHttp.answering(byHttp.redirecting(TlsPort))).mapErr(e -> e.message)?
+  // Nothing listens on the TLS port while it is asked for, so only `http-01` can be what was validated.
+  byHttp.listening()
+  waitFor(s"a certificate for $HttpName", seconds(60), () -> seen.obtained(HttpName) == 1)?
+  // The name resolves only for Pebble, so the request goes to the loopback with the name as its `Host`.
+  val plain = TcpStream.connect("127.0.0.1", HttpPort, seconds(10)).mapErr(e -> e.message)?
+  plain.writeText(s"GET /shop?q=1 HTTP/1.1\r\nHost: $HttpName\r\nConnection: close\r\n\r\n").mapErr(e -> e.message)?
+  val answer = string.fromUtf8Lossy(plain.readAll().mapErr(e -> e.message)?)
+  _ = plain.close()
+  expect(
+    answer.startsWith("HTTP/1.1 308") && answer.toLower.contains(s"location: https://$HttpName:$TlsPort/shop?q=1\r\n"),
+    s"port $HttpPort answers anything else with a redirect: ${answer.takeWhile(c -> c != '\r')}"
+  )?
+  println(s"   port $HttpPort redirects anything else: ${answer.takeWhile(c -> c != '\r')}")
+  val httpServer = byHttp.serve(table, "127.0.0.1", TlsPort).mapErr(e -> e.message)?
+  println(s"3. a TLS client is presented the certificate stored for $HttpName")
+  presented(setup, HttpName)?
+  httpServer.shutdown()
+  port80.shutdown()
+  byHttp.stop()?
+
+  println("4. started again on the same storage, both certificates are taken up with no new order")
+  val again = Seen()
+  val both = certificates(setup, again, [AlpnName, HttpName], [TlsAlpn01, Http01])
+  both.start()?
+  expect(both.allValid(), s"both names have a certificate as soon as the service starts: ${both.status()}")?
+  val bothServer = both.serve(table, "127.0.0.1", TlsPort).mapErr(e -> e.message)?
+  presented(setup, AlpnName)?
+  presented(setup, HttpName)?
+  // Three looks at every certificate.
+  sleep(seconds(7))
+  expect(again.clients.load() == 0, s"no client of the authority is made, not ${again.clients.load()}")?
+  expect(again.obtained(AlpnName) + again.obtained(HttpName) == 0, "no certificate is obtained")?
+  bothServer.shutdown()
+  both.stop()?
+  println(s"   clients of the authority made by the first instances: ${seen.clients.load()}, by the second: 0")
+  Ok(())
+
+private renew(setup: Setup) -> Result[unit, string]
+  val seen = Seen()
+  println(s"5. renewal: a certificate for $AlpnName renewed at about two thirds of its lifetime")
+  val alpn = certificates(setup, seen, [AlpnName], [TlsAlpn01])
+  alpn.start()?
+  val server = alpn.serve(site(), "127.0.0.1", TlsPort).mapErr(e -> e.message)?
+  waitFor(s"a certificate for $AlpnName", seconds(60), () -> seen.obtained(AlpnName) == 1)?
+  val first = stored(setup, AlpnName)?
+  val status = alpn.status()(0)
+  val lifetime = first.notAfter - first.notBefore
+  println(s"   first: serial ${first.serialNumber}, lifetime $lifetime, renewed at ${status.renewAt.get}")
+  presented(setup, AlpnName)?
+  waitFor(s"the renewal of $AlpnName", lifetime + seconds(30), () -> seen.obtained(AlpnName) == 2)?
+  val second = stored(setup, AlpnName)?
+  expect(second.serialNumber != first.serialNumber, "the renewed certificate is another")?
+  expect(second.notAfter > first.notAfter, "the renewed certificate ends later")?
+  expect(now() < first.notAfter, "the renewal came before the first certificate ended")?
+  println(s"   second: serial ${second.serialNumber}, until ${second.notAfter}, obtained before ${first.notAfter}")
+  presented(setup, AlpnName)?
+  server.shutdown()
+  alpn.stop()?
+  Ok(())
+
+// Checks that a client connecting to `name` on the TLS port is presented the certificate stored for it:
+// the handshake succeeds trusting the authority's issuing root alone, for `name`, and the certificate the
+// server sends is the one in the storage.
+private presented(setup: Setup, name: string) -> Result[unit, string]
+  val tcp = TcpStream.connect("127.0.0.1", TlsPort, seconds(10)).mapErr(e -> e.message)?
+  val stream = TlsStream.client(tcp, name, TlsClient().trust(setup.issuingRoot), seconds(10)) match
+    Ok(s) -> s
+    Err(e) ->
+      _ = tcp.close()
+      return Err(s"a TLS client trusting the issuing root for $name: ${e.message}")
+  _ = stream.close()
+  // The handshake above shows no certificate, so the one sent is read by another client.
+  val asked = Command("openssl", "s_client", "-connect", s"127.0.0.1:$TlsPort", "-servername", name)
+  val text = asked.withInput("").errorsToFile("/dev/null").output().mapErr(e -> e.message)?
+  val sent = certificatesFromPem(text).mapErr(e -> e.message)?
+  val kept = stored(setup, name)?
+  expect(!sent.isEmpty && sent(0).toDer() == kept.toDer(), s"the certificate sent for $name is the one stored")?
+  println(s"   presented for $name: serial ${kept.serialNumber}, until ${kept.notAfter}, issued by ${kept.issuer}")
+  Ok(())
+
+// The certificate the storage holds for `name`.
+private stored(setup: Setup, name: string) -> Result[Certificate, string]
+  val files = fs.glob(s"${setup.storageDir}/authority-*/certificates/$name.pem")
+  if files.length != 1 then return Err(s"one certificate stored for $name, not ${files.length}")
+  val chain = certificatesFromPem(fs.readText(files(0)).mapErr(e -> e.message)?).mapErr(e -> e.message)?
+  if chain.isEmpty then Err(s"no certificate in ${files(0)}") else Ok(chain(0))
+
+private waitFor(what: string, limit: Duration, done: () -> bool) -> Result[unit, string]
+  val until = now() + limit
+  while !done()
+    if now() > until then return Err(s"no $what within $limit")
+    sleep(seconds(1))
+  Ok(())
+
+private expect(holds: bool, what: string) -> Result[unit, string] = if holds then Ok(()) else Err(what)

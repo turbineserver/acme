@@ -6,9 +6,9 @@ module dev.turbineserver.acme
 import avin.crypto.{EcP256Key, PrivateKey, generatePrivateKey}
 import avin.crypto.x509.{DnsName, InvalidName, certificateRequest, selfSigned}
 import avin.io.IoError
-import avin.net.{TcpServer, Url}
+import avin.net.{ListenOptions, TcpServer, Url}
 import avin.net.http
-import avin.net.http.{Handler, Response, ServerRequest}
+import avin.net.http.{Handler, Response, ServerListen, ServerRequest}
 import avin.net.tls.{ClientHello, Present, Refuse, TlsChoice, TlsServer, TlsSource}
 import avin.random.Random
 import avin.threads.{Atomic, Channel, Semaphore, scope, sleep, spawn}
@@ -143,9 +143,15 @@ class AutoCertificates(
 
   // Serves `table` by https with these certificates, on every address unless `host` is another, and says
   // that the server listens: what a lifecycle's `run` is given. A server with other settings is started with
-  // `tls = Some(certificates)`, then `listening()`.
-  serve(table: RouteTable, host: string = "0.0.0.0", port: int = 443) -> Result[TcpServer, IoError]
-    val server = table.serve(host, port, tls = Some(self))?
+  // `tls = Some(certificates)`, then `listening()`. `listen` is how the server binds: `ListenOptions(reusePort =
+  // true)` lets a new instance bind the port while the old one still holds it, as turbine's restart recipe has.
+  serve(
+      table: RouteTable,
+      host: string = "0.0.0.0",
+      port: int = 443,
+      listen: ListenOptions = ServerListen
+  ) -> Result[TcpServer, IoError]
+    val server = table.serve(host, port, tls = Some(self), listen = listen)?
     listening()
     Ok(server)
 
@@ -221,12 +227,18 @@ class AutoCertificates(
       None -> Response.text(421, "Misdirected Request")
 
   // The server for port 80, as a service for the lifecycle: it answers `http-01` challenges and sends
-  // everything else to https, as `answering` and `redirecting` do.
-  redirects(host: string = "0.0.0.0", port: int = 80, httpsPort: int = 443) -> Resource[TcpServer]
+  // everything else to https, as `answering` and `redirecting` do. `listen` is how the server binds:
+  // `ListenOptions(reusePort = true)` joins the restart recipe of turbine's lifecycle guide.
+  redirects(
+      host: string = "0.0.0.0",
+      port: int = 80,
+      httpsPort: int = 443,
+      listen: ListenOptions = ServerListen
+  ) -> Resource[TcpServer]
     val handler = answering(redirecting(httpsPort))
     resource(
       "https redirects",
-      () -> http.serve(host, port, handler).mapErr(e -> e.message),
+      () -> http.serve(host, port, handler, listen = listen).mapErr(e -> e.message),
       server ->
         server.stop()
         Ok(())

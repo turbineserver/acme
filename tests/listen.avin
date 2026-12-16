@@ -1,0 +1,82 @@
+module tests
+
+// The listen options of the servers `AutoCertificates` makes: `reusePort` lets two of them, as an old
+// instance and its successor, hold one port, and without it the second bind fails.
+import avin.net.{ListenOptions, TcpServer}
+import avin.net.http.{Client, Request}
+
+import dev.turbineserver.acme.AutoCertificates
+
+private val Shared: ListenOptions = ListenOptions(reusePort = true)
+
+private redirectStatus(port: int) -> int =
+  val url = s"http://127.0.0.1:$port/page"
+  Client(maxRedirects = 0, keepAlive = false).send(Request("GET", url, [("Host", "localhost")])).ok.get.status
+
+@test("two port 80 servers share a port with reusePort, and both answer")
+redirectsShare()
+  val w = World()
+  defer w.stop()
+  val certificates = w.certificates(["localhost"])
+  val first = certificates.redirects("127.0.0.1", 0, listen = Shared)
+  first.start().ok.get
+  val port = first.get().port()
+  val second = certificates.redirects("127.0.0.1", port, listen = Shared)
+  second.start().ok.get
+  assertEq(second.get().port(), port)
+  assertEq(redirectStatus(port), 308)
+  first.stop().ok.get
+  assertEq(redirectStatus(port), 308)
+  second.stop().ok.get
+
+@test("two port 80 servers without reusePort cannot share a port")
+redirectsDoNotShare()
+  val w = World()
+  defer w.stop()
+  val certificates = w.certificates(["localhost"])
+  val first = certificates.redirects("127.0.0.1", 0)
+  first.start().ok.get
+  val second = certificates.redirects("127.0.0.1", first.get().port())
+  assert(second.start().isErr)
+  first.stop().ok.get
+
+@test("a port 80 server with reusePort cannot join one that did not ask for it")
+redirectsOneSided()
+  val w = World()
+  defer w.stop()
+  val certificates = w.certificates(["localhost"])
+  val first = certificates.redirects("127.0.0.1", 0)
+  first.start().ok.get
+  val second = certificates.redirects("127.0.0.1", first.get().port(), listen = Shared)
+  assert(second.start().isErr)
+  first.stop().ok.get
+
+@test("the default listen options of redirects still answer")
+redirectsDefault()
+  val w = World()
+  defer w.stop()
+  val certificates = w.certificates(["localhost"])
+  val pages = certificates.redirects("127.0.0.1", 0)
+  pages.start().ok.get
+  assertEq(redirectStatus(pages.get().port()), 308)
+  pages.stop().ok.get
+
+@test("two https servers share a port with reusePort")
+serveShares()
+  val w = World()
+  defer w.stop()
+  val certificates = w.certificates(["localhost"])
+  val first = certificates.serve(table(), "127.0.0.1", 0, listen = Shared).ok.get
+  val second = certificates.serve(table(), "127.0.0.1", first.port(), listen = Shared).ok.get
+  assertEq(second.port(), first.port())
+  first.stop()
+  second.stop()
+
+@test("two https servers without reusePort cannot share a port")
+serveDoesNotShare()
+  val w = World()
+  defer w.stop()
+  val certificates = w.certificates(["localhost"])
+  val first = certificates.serve(table(), "127.0.0.1", 0).ok.get
+  assert(certificates.serve(table(), "127.0.0.1", first.port()).isErr)
+  first.stop()

@@ -2,13 +2,15 @@ module tests
 
 // The README's first example, compiled whole and never run, since it would ask the real authority for
 // certificates on ports 80 and 443; and its other snippets.
+import avin.net.ListenOptions
+import avin.net.http.ServerListen
 import avin.net.tls.TlsServer
 
 import dev.turbineserver.acme.{
   AutoCertificates, CertificateEvent, DirectoryStorage, LetsEncryptStaging, Http01, TlsAlpn01, logEvent
 }
 
-import dev.turbineserver.turbine.{get, lifecycle, router}
+import dev.turbineserver.turbine.{RouteTable, get, lifecycle, router}
 
 readmeAutomaticMain()
   val certificates = AutoCertificates(
@@ -40,6 +42,12 @@ readmeStaging(usual: TlsServer)
   )
   for s in certificates.status()
     println(s"${s.name}: until ${s.notAfter}, renewed at ${s.renewAt}, ${s.failure.map(f -> f.reason)}")
+
+readmeSharing(certificates: AutoCertificates, table: RouteTable)
+  val sharing = ListenOptions(reusePort = true, connections = ServerListen.connections)
+  _ = certificates.serve(table, listen = sharing)
+  val redirects = certificates.redirects(listen = sharing)
+  _ = redirects
 
 @test("the README's examples compile")
 readmeAutomatic() = assert(true)

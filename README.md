@@ -149,9 +149,18 @@ request whose `Host` is none of them is answered `421 Misdirected Request` rathe
 says. A path under `/.well-known/acme-challenge/` that is no challenge shown is `404`.
 
 `serve(table, host, port, listen)` and `redirects(host, port, httpsPort, listen)` take `listen` for how
-the server binds. The restart recipe of turbine's lifecycle guide works with `listen =
-ListenOptions(reusePort = true)` on both servers: a new instance binds port 443 and port 80 while the old
-one still holds them.
+the server binds, the engine's `ServerListen` unless given others. The restart recipe of turbine's
+lifecycle guide works with the same `listen` on both servers: a new instance binds port 443 and port 80
+while the old one still holds them.
+
+```avin
+val sharing = ListenOptions(reusePort = true, connections = ServerListen.connections)
+_ = certificates.serve(table, listen = sharing)
+val redirects = certificates.redirects(listen = sharing)
+```
+
+Keeping `ServerListen.connections` keeps the engine's socket settings (no delay, keep-alive);
+`ListenOptions(reusePort = true)` alone drops them.
 
 `redirecting(httpsPort)` and `answering(next)` are the two handlers, for a port 80 server of the
 program's own.

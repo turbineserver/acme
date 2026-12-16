@@ -143,8 +143,9 @@ class AutoCertificates(
 
   // Serves `table` by https with these certificates, on every address unless `host` is another, and says
   // that the server listens: what a lifecycle's `run` is given. A server with other settings is started with
-  // `tls = Some(certificates)`, then `listening()`. `listen` is how the server binds: `ListenOptions(reusePort =
-  // true)` lets a new instance bind the port while the old one still holds it, as turbine's restart recipe has.
+  // `tls = Some(certificates)`, then `listening()`. `listen` is how the server binds: with `reusePort = true`
+  // (and `connections = ServerListen.connections`) a new instance binds the port while the old one still holds
+  // it, as turbine's restart recipe has.
   serve(
       table: RouteTable,
       host: string = "0.0.0.0",
@@ -228,7 +229,8 @@ class AutoCertificates(
 
   // The server for port 80, as a service for the lifecycle: it answers `http-01` challenges and sends
   // everything else to https, as `answering` and `redirecting` do. `listen` is how the server binds:
-  // `ListenOptions(reusePort = true)` joins the restart recipe of turbine's lifecycle guide.
+  // `reusePort = true` (with `connections = ServerListen.connections`) joins the restart recipe of turbine's
+  // lifecycle guide.
   redirects(
       host: string = "0.0.0.0",
       port: int = 80,

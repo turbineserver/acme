@@ -277,8 +277,9 @@ checks/pebble/run.sh <that directory>
 ```
 
 The certificate each TLS client is presented is read through the connection's `peerCertificates`, with
-no external tool; only the script's own API root for Pebble is made with `openssl`. It downloads nothing, binds to 127.0.0.1 alone (ports 14000, 15000, 8053, 8055, 15443 and 15080), stops
-what it started by PID and prints `PASS: acme against pebble`.
+no external tool, and the private authority Pebble's API is served under is made in Avin
+(`selfSigned` and `issued`), so no `openssl` is needed at all. It downloads nothing, binds to
+127.0.0.1 alone (ports 14000, 15000, 8053, 8055, 15443 and 15080), stops what it started by PID and prints `PASS: acme against pebble`.
 
 ## What it does not do
 

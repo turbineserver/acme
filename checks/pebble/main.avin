@@ -11,14 +11,19 @@
 // The API root is the one the authority's directory is served under; the issuing root is the one its
 // certificates lead to. The names resolve to 127.0.0.1 by Pebble's DNS server, which also decides the
 // ports Pebble validates on, `TlsPort` and `HttpPort`.
-import avin.crypto.PrivateKey
-import avin.crypto.x509.{Certificate, certificateFromDer, certificatesFromPem}
+//
+// Before Pebble starts, `run.sh` runs `api-certs <directory>`, which writes the root and the certificate
+// Pebble's API is served under, `api-root.pem`, `api.pem` and `api.key`: a private authority of a day, and
+// a certificate it issues for 127.0.0.1 and localhost.
+import avin.crypto.{EcP256Key, PrivateKey, generatePrivateKey}
+import avin.crypto.x509.{Certificate, certificateFromDer, certificatesFromPem, issued, selfSigned}
 import avin.fs
 import avin.net.TcpStream
 import avin.net.http
 import avin.net.tls.{TlsClient, TlsStream}
 import avin.threads.{Atomic, sleep}
 import avin.time.{Duration, Instant, now, seconds}
+import avin.time.hours
 
 import dev.turbineserver.acme.{
   AcmeClient, Authority, AutoCertificates, CertificateEvent, ChallengeKind, DirectoryStorage, Http01, Obtained,
@@ -49,7 +54,29 @@ private class Seen: Sendable
     Obtained(n, _) -> n == name
     _ -> false).length
 
+// The authority and the API certificate Pebble is served with, written into `dir`.
+private apiCertificates(dir: string) -> Result[unit, string]
+  val rootKey = generatePrivateKey(EcP256Key)
+  val apiKey = generatePrivateKey(EcP256Key)
+  val root = selfSigned(
+    rootKey,
+    ["acme-pebble-check-api-root"],
+    validFor = 48.hours,
+    isCa = true
+  ).mapErr(e -> e.message)?
+  val api = issued(apiKey.publicKey, ["127.0.0.1", "localhost"], root, rootKey, validFor = 48.hours)
+    .mapErr(e -> e.message)?
+  fs.writeText(s"$dir/api-root.pem", root.toPem()).mapErr(e -> e.message)?
+  fs.writeText(s"$dir/api.pem", api.toPem()).mapErr(e -> e.message)?
+  fs.writeText(s"$dir/api.key", apiKey.toPem()).mapErr(e -> e.message)
+
 main(args: Vector[string]) -> int
+  if args.length == 2 && args(0) == "api-certs"
+    return apiCertificates(args(1)) match
+      Ok(_) -> 0
+      Err(reason) ->
+        eprintln(s"FAIL api-certs: $reason")
+        1
   if args.length != 5
     eprintln("usage: check obtain|renew <directory URL> <API root PEM> <issuing root PEM> <storage dir>")
     return 2

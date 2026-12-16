@@ -49,13 +49,7 @@ for port in 14000 15000 8053 8055 15443 15080; do
 done
 
 # The root and certificate Pebble's API is served under; the release has none of its own.
-openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 \
-  -subj "/CN=acme pebble check API root" -keyout "$work/api-root.key" -out "$work/api-root.pem" 2> /dev/null
-openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
-  -subj "/CN=127.0.0.1" -keyout "$work/api.key" -out "$work/api.csr" 2> /dev/null
-printf 'subjectAltName=IP:127.0.0.1,DNS:localhost\nbasicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\n' > "$work/api.ext"
-openssl x509 -req -in "$work/api.csr" -CA "$work/api-root.pem" -CAkey "$work/api-root.key" -CAcreateserial \
-  -days 2 -extfile "$work/api.ext" -out "$work/api.pem" 2> /dev/null
+avin run "$check_dir" -- api-certs "$work"
 
 # Runs Pebble, certificates living $2 seconds, and the program's phase $1 against it.
 phase() {

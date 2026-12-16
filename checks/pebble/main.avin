@@ -12,12 +12,11 @@
 // certificates lead to. The names resolve to 127.0.0.1 by Pebble's DNS server, which also decides the
 // ports Pebble validates on, `TlsPort` and `HttpPort`.
 import avin.crypto.PrivateKey
-import avin.crypto.x509.{Certificate, certificatesFromPem}
+import avin.crypto.x509.{Certificate, certificateFromDer, certificatesFromPem}
 import avin.fs
 import avin.net.TcpStream
 import avin.net.http
 import avin.net.tls.{TlsClient, TlsStream}
-import avin.process.Command
 import avin.threads.{Atomic, sleep}
 import avin.time.{Duration, Instant, now, seconds}
 
@@ -181,8 +180,8 @@ private renew(setup: Setup) -> Result[unit, string]
   Ok(())
 
 // Checks that a client connecting to `name` on the TLS port is presented the certificate stored for it:
-// the handshake succeeds trusting the authority's issuing root alone, for `name`, and the certificate the
-// server sends is the one in the storage.
+// the handshake succeeds trusting the authority's issuing root alone, for `name`, and the leaf certificate
+// the server sends, read from the connection's `peerCertificates`, is the one in the storage.
 private presented(setup: Setup, name: string) -> Result[unit, string]
   val tcp = TcpStream.connect("127.0.0.1", TlsPort, seconds(10)).mapErr(e -> e.message)?
   val stream = TlsStream.client(tcp, name, TlsClient().trust(setup.issuingRoot), seconds(10)) match
@@ -190,13 +189,13 @@ private presented(setup: Setup, name: string) -> Result[unit, string]
     Err(e) ->
       _ = tcp.close()
       return Err(s"a TLS client trusting the issuing root for $name: ${e.message}")
+  val chain = stream.peerCertificates()
   _ = stream.close()
-  // The handshake above shows no certificate, so the one sent is read by another client.
-  val asked = Command("openssl", "s_client", "-connect", s"127.0.0.1:$TlsPort", "-servername", name)
-  val text = asked.withInput("").errorsToFile("/dev/null").output().mapErr(e -> e.message)?
-  val sent = certificatesFromPem(text).mapErr(e -> e.message)?
+  val sent = chain.mapErr(e -> e.message)?
+  if sent.isEmpty then return Err(s"no certificate sent for $name")
+  val leaf = certificateFromDer(sent(0)).mapErr(e -> e.message)?
   val kept = stored(setup, name)?
-  expect(!sent.isEmpty && sent(0).toDer() == kept.toDer(), s"the certificate sent for $name is the one stored")?
+  expect(leaf.toDer() == kept.toDer(), s"the certificate sent for $name is the one stored")?
   println(s"   presented for $name: serial ${kept.serialNumber}, until ${kept.notAfter}, issued by ${kept.issuer}")
   Ok(())
 

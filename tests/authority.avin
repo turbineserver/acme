@@ -249,9 +249,7 @@ private accountOf(signed: Signed, plan: Plan, books: Mutex[Books], base: string)
     Some(id) -> showMember(200, books.with(b -> b.members(id)), id, base)
     None ->
       if asked.get("onlyReturnExisting") == Some(Bool(true)) then return problem(
-        400,
-        "accountDoesNotExist",
-        "no account"
+        400, "accountDoesNotExist", "no account"
       )
       val agreed = asked.get("termsOfServiceAgreed") == Some(Bool(true))
       if plan.terms && !agreed then return problem(403, "userActionRequired", "the terms are not agreed to")

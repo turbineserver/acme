@@ -7,7 +7,7 @@ the protocol's client (RFC 8555), for a program that wants to ask for certificat
 
 ```hocon
 dependencies {
-  acme { git = "github.com/turbineserver/acme", version = "0.0.1" }
+  acme { git = "github.com/turbineserver/acme", version = "0.0.2" }
   turbine { git = "github.com/turbineserver/turbine", version = "0.0.16" }
 }
 ```
@@ -38,7 +38,7 @@ main()
 
 `AutoCertificates` is a turbine `Service` and the `TlsSource` the server presents certificates from.
 `serve(table)` serves on port 443 of every address and tells the certificates that the server listens;
-`redirects()` is port 80. The start of the certificates asks the authority nothing: it takes up the certificates already
+`redirects()` is port 80. The certificates' start asks the authority nothing: it takes up those already
 stored, so a server whose authority cannot be reached starts and presents them all the same. The first
 certificate of a name is asked for once the server listens (a `tls-alpn-01` challenge is answered by
 the server itself), or `startDelay` (ten seconds) after the start where nothing says so; a server
@@ -147,6 +147,7 @@ against.
 (`301` lets a client turn a `POST` into a `GET`). The redirect is only ever to one of the names: a
 request whose `Host` is none of them is answered `421 Misdirected Request` rather than sent where it
 says. A path under `/.well-known/acme-challenge/` that is no challenge shown is `404`.
+
 `serve(table, host, port, listen)` and `redirects(host, port, httpsPort, listen)` take `listen` for how
 the server binds. The restart recipe of turbine's lifecycle guide works with `listen =
 ListenOptions(reusePort = true)` on both servers: a new instance binds port 443 and port 80 while the old

@@ -7,8 +7,8 @@ the protocol's client (RFC 8555), for a program that wants to ask for certificat
 
 ```hocon
 dependencies {
-  acme { git = "github.com/turbineserver/acme", version = "0.0.3" }
-  turbine { git = "github.com/turbineserver/turbine", version = "0.0.19" }
+  acme { git = "github.com/turbineserver/acme", version = "0.0.4" }
+  turbine { git = "github.com/turbineserver/turbine", version = "0.0.24" }
 }
 ```
 
@@ -210,7 +210,7 @@ main()
   val client = AcmeClient(LetsEncryptStaging, generatePrivateKey(EcP256Key))
   certificateFor(client, generatePrivateKey(EcP256Key), pages) match
     Ok(chain) -> println(s"a certificate until ${chain.notAfter}:\n${chain.toPem()}")
-    Err(e) -> eprintln(e.toString())
+    Err(e) -> eprintln(e.toString)
 ```
 
 A real program keeps both keys: the account's names the account from then on, and the certificate's is

@@ -173,7 +173,7 @@ private handlerOf(
           Err(response) -> response
           Ok(signed) ->
             val parts = path.split("/").drop(1)
-            val id = if parts.length > 1 then parts(1).toIntOption().get else 0
+            val id = if parts.length > 1 then parts(1).toIntOption.get else 0
             parts(0) match
               "account" -> accountOf(signed, plan, books, base)
               "order" -> if parts.length == 1 then orderOf(signed, plan, books, base)
@@ -241,7 +241,7 @@ private checkSigned(r: ServerRequest, books: Mutex[Books], base: string) -> Resu
   if r.header("Content-Type") != Some("application/jose+json") then
     return Err(problem(415, "malformed", "the content is not application/jose+json"))
   if r.header("User-Agent").isEmpty then return Err(malformed("no User-Agent"))
-  val body = json.parse(r.body).mapErr(e -> malformed(e.toString()))?
+  val body = json.parse(r.body).mapErr(e -> malformed(e.toString))?
   if body.keys.sorted != [
     "payload", "protected", "signature"
   ] then return Err(malformed("not a flattened JWS"))
@@ -250,7 +250,7 @@ private checkSigned(r: ServerRequest, books: Mutex[Books], base: string) -> Resu
   val signature = partOf(body, "signature")?
   val headerText = fromBase64Url(protectedPart).mapErr(e -> malformed(e.message))?
   val payload = fromBase64Url(payloadPart).mapErr(e -> malformed(e.message))?
-  val header = json.parse(headerText.toArray()).mapErr(e -> malformed(e.toString()))?
+  val header = json.parse(headerText.toArray()).mapErr(e -> malformed(e.toString))?
   books.with(b -> b.headers = b.headers :+ header.render)
   if header.get("alg") != Some(Str("ES256")) then return Err(
     problem(400, "badSignatureAlgorithm", "not ES256")

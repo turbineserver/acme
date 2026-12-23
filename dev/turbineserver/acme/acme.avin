@@ -185,7 +185,7 @@ private dnsNamesOf(request: CertificateRequest) -> Result[Vector[string], AcmeEr
   for name in request.names
     name match
       DnsName(text) -> found.addOne(text)
-      other -> return Err(UnusableName(other.toString(), "it is not a DNS name"))
+      other -> return Err(UnusableName(other.toString, "it is not a DNS name"))
   Ok(found.toVector)
 
 // -- an order, from its making to its certificate -------------------------------------------------------

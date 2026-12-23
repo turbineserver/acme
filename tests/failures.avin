@@ -110,7 +110,7 @@ notAuthorized()
       assertEq(names(0).problem, Problem(Acme + "dns", "look-up failed", Some(400), None, [sub]))
     other -> fail(s"answered $other")
   assertEq(
-    error.toString(),
+    error.toString,
     "the authority did not accept b.example (dns: look-up failed (b.example: caa: forbidden))",
   )
   assertEq(b.site.events().length, 4)
@@ -398,6 +398,18 @@ slowAnswers()
   val c = Bench(plan, timeLimit = millis(300))
   defer c.stop()
   assertEq(c.obtain(["www.example.com"]).err, Some(TimeLimitPassed("making the order")))
+
+@test(
+  "an authority silent for more than a minute is waited for where the request's timeout is longer",
+  timeout: 120,
+)
+patientRequests()
+  val plan = Plan(intercept = (p, _) ->
+    if p == "/order" then sleep(seconds(61))
+    None)
+  val b = Bench(plan, timeLimit = seconds(120), requestTimeout = seconds(90))
+  defer b.stop()
+  assert(b.obtain(["www.example.com"]).isOk)
 
 @test("a caller that cancels leaves nothing presented")
 cancelled()

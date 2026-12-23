@@ -75,7 +75,7 @@ private val KeptFor = seconds(2)
 
 // `text` as a value of the document type `T`, or why the reply from `url` is none.
 private decoded[T: JsonDecoder](url: string, response: Response) -> Result[T, AcmeError] =
-  json.decode[T](response.body).mapErr(e -> BadReply(url, e.toString()))
+  json.decode[T](response.body).mapErr(e -> BadReply(url, e.toString))
 
 // Whether `text` is base64url without padding, the form of every nonce and token.
 private isBase64Url(text: string) -> bool =
@@ -88,7 +88,7 @@ private retryAfter(response: Response) -> Option[Duration]
   val text = response.header("Retry-After")?.trim
   if not text.isEmpty and text.forall(
     c -> '0' <= c <= '9'
-  ) then return secondsOption(text.toLongOption()?)
+  ) then return secondsOption(text.toLongOption?)
   val wait = parseHttpDate(text).ok? - now()
   Some(if wait.isNegative then Duration.Zero else wait)
 
@@ -254,9 +254,11 @@ private class Session(private val settings: AcmeClient)
     val left = remaining()
     if left <= Duration.Zero then return Err(TimeLimitPassed(doing))
     val limit = if left < settings.requestTimeout then left else settings.requestTimeout
+    // The request's own limit is the only one: a silent authority is waited for as long as it says, past the
+    // HTTP client's bound on each read and write.
     val bounded = request.withTls(
       settings.tls
-    ).withConnectTimeout(limit).withTotalTimeout(limit).withoutDecoding()
+    ).withTimeout(Duration.Zero).withConnectTimeout(limit).withTotalTimeout(limit).withoutDecoding()
     client.send(bounded) match
       Ok(response) ->
         response.header("Replay-Nonce") match

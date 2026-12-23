@@ -47,7 +47,7 @@ readmeMain()
   val client = AcmeClient(LetsEncryptStaging, generatePrivateKey(EcP256Key))
   certificateFor(client, generatePrivateKey(EcP256Key), pages) match
     Ok(chain) -> println(s"a certificate until ${chain.notAfter}:\n${chain.toPem()}")
-    Err(e) -> eprintln(e.toString())
+    Err(e) -> eprintln(e.toString)
 
 @test(
   "the README's responder shows a page while its challenge is presented, and obtains a certificate"

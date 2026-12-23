@@ -62,4 +62,4 @@ impl Display for CertificateEvent
 
 // Writes `event` to the default log, as a warning where it says that something is wrong.
 logEvent(event: CertificateEvent) =
-  if event.isTrouble then log.warn(event.toString()) else log.info(event.toString())
+  if event.isTrouble then log.warn(event.toString) else log.info(event.toString)

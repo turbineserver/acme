@@ -31,7 +31,7 @@ impl Display for Problem
     val about = name.map(n -> s"$n: ").getOrElse("")
     val said = if detail.isEmpty then "" else s": $detail"
     val parts = if subproblems.isEmpty then "" else subproblems.map(
-      p -> p.toString()
+      p -> p.toString
     ).mkString(" (", "; ", ")")
     out.writeField(about + kind.stripPrefix(ProblemPrefix) + said + parts, spec)
 

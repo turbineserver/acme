@@ -21,7 +21,7 @@ import dev.turbineserver.turbine.lifecycle
 
 // The serial number of what is presented for `name`, which tells one certificate from another.
 private serialAt(port: int, name: string = "localhost") -> string =
-  presentedAt(port, name).map(p -> p.certificate.serialNumber.toString()).ok.get
+  presentedAt(port, name).map(p -> p.certificate.serialNumber.toString).ok.get
 
 @test(
   "a server gets its first certificate once it listens, by a challenge answered in its own handshakes"

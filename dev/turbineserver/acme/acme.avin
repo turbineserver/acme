@@ -75,9 +75,8 @@ class AcmeClient(
 ): Sendable
   for limit in [timeLimit, requestTimeout, pollInterval]
     if limit <= Duration.Zero then fail(s"an ACME client's limit of $limit: it is more than zero")
-  if maxResponseBytes < 1 then fail(
-    s"an ACME client's response limit of $maxResponseBytes bytes: it is at least one"
-  )
+  if maxResponseBytes < 1
+    fail(s"an ACME client's response limit of $maxResponseBytes bytes: it is at least one")
 
   // The URL of the authority's terms of service, `None` where it has none.
   termsOfService() -> Result[Option[string], AcmeError] = conversing(s -> termsOf(s))
@@ -139,9 +138,7 @@ class AcmeClient(
   // What `body` makes of a new conversation, which is closed after it.
   private conversing[T](body: (Session) -> Result[T, AcmeError]) -> Result[T, AcmeError]
     if accountKey.kind != EcP256Key then
-      return Err(
-        UnusableKey(s"the account's key is a ${accountKey.kind} key, and must be a P-256 one")
-      )
+      return Err(UnusableKey(s"the account's key is a ${accountKey.kind} key, and must be a P-256 one"))
     val session = Session(self)
     defer session.close()
     body(session)
@@ -200,9 +197,8 @@ private issue(
 ) -> Result[CertificateChain, AcmeError]
   val newOrder = s.directory()?.newOrder
   s.begin("making the order")
-  val identifiers = Arr(
-    wanted.map(n -> Json.obj(("type", Json.str("dns")), ("value", Json.str(n))))
-  )
+  val identifiers =
+    Arr(wanted.map(n -> Json.obj(("type", Json.str("dns")), ("value", Json.str(n)))))
   val made = s.post(newOrder, Json.obj(("identifiers", identifiers)).render, Some(account))?
   val at = locationOf(newOrder, made)?
   var order = decoded[OrderDoc](newOrder, made)?
@@ -287,9 +283,8 @@ private authorize(
   for w in waiting
     s.poll[AuthorizationDoc](w.url, account, a -> a.status != "pending") match
       Ok(doc) ->
-        if doc.status != "valid" then failed.addOne(
-          FailedName(w.challenge.name, problemIn(doc, Some(w.challenge.kind)))
-        )
+        if doc.status != "valid"
+          failed.addOne(FailedName(w.challenge.name, problemIn(doc, Some(w.challenge.kind))))
       // What is already known to be refused says more than that the rest could not be learned.
       Err(e) -> return Err(if failed.isEmpty then e else AuthorizationFailed(failed.toVector))
   if failed.isEmpty then Ok(()) else Err(AuthorizationFailed(failed.toVector))
@@ -305,9 +300,8 @@ private chosen(
   for kind in kinds
     if offered.find(c -> c.kind == kind.name) is Some(doc)
       val token = doc.token.getOrElse("")
-      if not isBase64Url(token) then return Err(
-        BadReply(url, s"the ${kind.name} challenge has no usable token")
-      )
+      if not isBase64Url(token)
+        return Err(BadReply(url, s"the ${kind.name} challenge has no usable token"))
       return Ok((doc.url, Challenge(kind, name, token, s.keyAuthorization(token))))
   Err(NoUsableChallenge(name, offered.map(c -> c.kind)))
 

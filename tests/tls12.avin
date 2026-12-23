@@ -29,9 +29,10 @@ private helloFor(name: string, protocols: Vector[string]) -> Vector[byte]
     ++ extension(13, sized(two(0x0403) ++ two(0x0503) ++ two(0x0804) ++ two(0x0401)))
   val random = Vector.fill(32, byte(7))
   val body = two(0x0303) ++ random ++ [byte(0)]
-    ++ sized(
-      two(0xc02b) ++ two(0xc02c) ++ two(0xcca9) ++ two(0xc02f)
-    ) ++ [byte(1), byte(0)] ++ sized(extensions)
+    ++ sized(two(0xc02b)
+      ++ two(0xc02c)
+      ++ two(0xcca9)
+      ++ two(0xc02f)) ++ [byte(1), byte(0)] ++ sized(extensions)
   val message = Vector(byte(1), byte(0)) ++ sized(body)
   Vector(byte(22)) ++ two(0x0301) ++ sized(message)
 

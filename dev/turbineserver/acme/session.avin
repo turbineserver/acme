@@ -79,16 +79,14 @@ private decoded[T: JsonDecoder](url: string, response: Response) -> Result[T, Ac
 
 // Whether `text` is base64url without padding, the form of every nonce and token.
 private isBase64Url(text: string) -> bool =
-  not text.isEmpty and text.forall(
-    c -> 'a' <= c <= 'z' or 'A' <= c <= 'Z' or '0' <= c <= '9' or c == '-' or c == '_'
-  )
+  not text.isEmpty and text.forall(c ->
+    'a' <= c <= 'z' or 'A' <= c <= 'Z' or '0' <= c <= '9' or c == '-' or c == '_')
 
 // How long a response says to wait before asking again: `Retry-After`, in seconds or as a date.
 private retryAfter(response: Response) -> Option[Duration]
   val text = response.header("Retry-After")?.trim
-  if not text.isEmpty and text.forall(
-    c -> '0' <= c <= '9'
-  ) then return secondsOption(text.toLongOption?)
+  if not text.isEmpty and text.forall(c -> '0' <= c <= '9')
+    return secondsOption(text.toLongOption?)
   val wait = parseHttpDate(text).ok? - now()
   Some(if wait.isNegative then Duration.Zero else wait)
 
@@ -118,28 +116,20 @@ private signedBody(
   val who = account match
     Some(kid) -> ("kid", Json.str(kid))
     None -> ("jwk", Json.obj(key.publicKey.toJwk().members.map(m -> (m.0, Json.str(m.1)))*))
-  val header = Json.obj(
-    ("alg", Json.str("ES256")),
-    ("nonce", Json.str(nonce)),
-    ("url", Json.str(url)),
-    who,
-  )
+  val header =
+    Json.obj(("alg", Json.str("ES256")), ("nonce", Json.str(nonce)), ("url", Json.str(url)), who)
   val protectedPart = toBase64Url(header.render)
   val payloadPart = toBase64Url(payload)
-  val der = key.sign(
-    EcdsaP256Sha256,
-    protectedPart + "." + payloadPart,
-  ).mapErr(e -> SigningFailed(e))?
+  val der =
+    key.sign(EcdsaP256Sha256, protectedPart + "." + payloadPart).mapErr(e -> SigningFailed(e))?
   val signature = ecdsaFixedSignature(der, EcdsaP256Sha256) match
     Some(fixed) -> toBase64Url(fixed)
     None -> fail("an ES256 signature has no fixed-width form")
-  Ok(
-    Json.obj(
-      ("protected", Json.str(protectedPart)),
-      ("payload", Json.str(payloadPart)),
-      ("signature", Json.str(signature)),
-    ).render
-  )
+  Ok(Json.obj(
+    ("protected", Json.str(protectedPart)),
+    ("payload", Json.str(payloadPart)),
+    ("signature", Json.str(signature)),
+  ).render)
 
 // A conversation of `settings`' client, ending `settings.timeLimit` after it is made.
 private class Session(private val settings: AcmeClient)
@@ -220,9 +210,8 @@ private class Session(private val settings: AcmeClient)
     Ok(())
 
   // What answers a challenge's `token`: it and the account key's thumbprint (RFC 8555 § 8.1).
-  keyAuthorization(
-      token: string
-  ) -> string = token + "." + settings.accountKey.publicKey.toJwk().thumbprint()
+  keyAuthorization(token: string) -> string =
+    token + "." + settings.accountKey.publicKey.toJwk().thumbprint()
 
   private remaining() -> Duration = deadline - monotonic()
 
@@ -256,15 +245,12 @@ private class Session(private val settings: AcmeClient)
     val limit = if left < settings.requestTimeout then left else settings.requestTimeout
     // The request's own limit is the only one: a silent authority is waited for as long as it says, past the
     // HTTP client's bound on each read and write.
-    val bounded = request.withTls(
-      settings.tls
-    ).withTimeout(Duration.Zero).withConnectTimeout(limit).withTotalTimeout(limit).withoutDecoding()
+    val bounded = request.withTls(settings.tls).withTimeout(Duration.Zero).withConnectTimeout(limit).withTotalTimeout(limit).withoutDecoding()
     client.send(bounded) match
       Ok(response) ->
         response.header("Replay-Nonce") match
           Some(n) if isBase64Url(n) -> nonce = Some(n)
           _ -> ()
         Ok(response)
-      Err(e) -> Err(
-        if remaining() <= Duration.Zero then TimeLimitPassed(doing) else HttpFailed(request.url, e)
-      )
+      Err(e) -> Err(if remaining() <= Duration.Zero then TimeLimitPassed(doing)
+        else HttpFailed(request.url, e))

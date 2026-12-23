@@ -26,9 +26,8 @@ class Site(val kinds: Vector[ChallengeKind] = [Http01], broken: string = ""): Ch
   val url: string = s"http://127.0.0.1:${server.port()}"
 
   override present(challenge: Challenge) -> Result[unit, string]
-    showing.update(
-      s -> Showing(s.now :+ challenge, s.events :+ s"present ${challenge.kind} ${challenge.name}")
-    )
+    showing.update(s ->
+      Showing(s.now :+ challenge, s.events :+ s"present ${challenge.kind} ${challenge.name}"))
     if challenge.name == broken then Err("the disk is full") else Ok(())
 
   override withdraw(challenge: Challenge)
@@ -53,9 +52,9 @@ class Site(val kinds: Vector[ChallengeKind] = [Http01], broken: string = ""): Ch
   stop() = server.shutdown()
 
 private pagesOf(showing: Mutex[Showing]) -> http.Handler = r ->
-  showing.get().now.find(
-    c -> c.kind == Http01 and c.path == r.path and r.header("Host") == Some(c.name)
-  ) match
+  showing.get().now.find(c -> c.kind == Http01
+      and c.path == r.path
+      and r.header("Host") == Some(c.name)) match
     Some(c) -> Response.text(200, c.keyAuthorization)
     None -> Response.text(404, "nothing here")
 

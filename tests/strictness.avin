@@ -9,9 +9,8 @@ import avin.net.http.{Request, Response}
 import dev.avinlang.json
 import dev.avinlang.json.{Json, Str}
 
-private nonceOf(
-    a: FakeAuthority
-) -> string = http.head(a.url + "/nonce").ok.get.header("Replay-Nonce").get
+private nonceOf(a: FakeAuthority) -> string =
+  http.head(a.url + "/nonce").ok.get.header("Replay-Nonce").get
 
 private jwkOf(key: PrivateKey) -> (string, Json) = (
   "jwk",
@@ -35,20 +34,16 @@ private send(
     ("payload", Str(input.split(".")(1))),
     ("signature", Str(toBase64Url(signature))),
   ).render
-  http.send(
-    Request(
-      "POST",
-      a.url + path,
-      [("Content-Type", "application/jose+json"), ("User-Agent", "tests")],
-    ).withBody(body)
-  ).ok.get
+  http.send(Request(
+    "POST",
+    a.url + path,
+    [("Content-Type", "application/jose+json"), ("User-Agent", "tests")],
+  ).withBody(body)).ok.get
 
 private kindOf(r: Response) -> string =
   json.parse(r.body).ok.get("type").asString.get.stripPrefix("urn:ietf:params:acme:error:")
 
-@test(
-  "the authority takes a nonce once, and refuses a wrong url, a wrong key and a key named the wrong way"
-)
+@test("the authority takes a nonce once, and refuses a wrong url, a wrong key and a key named the wrong way")
 authorityRefuses()
   val a = FakeAuthority(Plan(terms = false), () -> "http://127.0.0.1:1", _ -> None)
   defer a.stop()

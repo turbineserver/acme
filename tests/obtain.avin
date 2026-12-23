@@ -142,9 +142,7 @@ noTerms()
   assertEq(b.client.register([], agreesToTerms = false).ok.get.contacts, [])
   assert(not b.authority.members()(0).agreed)
 
-@test(
-  "an authority of its own root is reached over TLS by a client that trusts the root, and by no other"
-)
+@test("an authority of its own root is reached over TLS by a client that trusts the root, and by no other")
 privateAuthority()
   val site = Site()
   defer site.stop()

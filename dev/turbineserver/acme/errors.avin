@@ -30,9 +30,8 @@ impl Display for Problem
   display(out: Writer, spec: FormatSpec)
     val about = name.map(n -> s"$n: ").getOrElse("")
     val said = if detail.isEmpty then "" else s": $detail"
-    val parts = if subproblems.isEmpty then "" else subproblems.map(
-      p -> p.toString
-    ).mkString(" (", "; ", ")")
+    val parts =
+      if subproblems.isEmpty then "" else subproblems.map(p -> p.toString).mkString(" (", "; ", ")")
     out.writeField(about + kind.stripPrefix(ProblemPrefix) + said + parts, spec)
 
 // A name the authority did not accept as the program's, and why.
@@ -82,9 +81,8 @@ data AcmeError
 impl Error for AcmeError
   // A sentence saying what went wrong.
   message -> string = self match
-    WildcardName(
-      name
-    ) -> s"`$name` is a wildcard, which needs a DNS-01 challenge, and this client answers none"
+    WildcardName(name) ->
+      s"`$name` is a wildcard, which needs a DNS-01 challenge, and this client answers none"
     UnusableName(name, reason) -> s"no certificate can be asked for `$name`: $reason"
     NoNames -> "a certificate needs at least one name"
     UnusableKey(reason) -> reason
@@ -94,17 +92,14 @@ impl Error for AcmeError
     HttpFailed(url, _) -> s"asking $url"
     InsecureUrl(url) -> s"the authority gave a URL that is not https: $url"
     BadReply(url, reason) -> s"the reply from $url is not ACME's: $reason"
-    RateLimited(
-      problem,
-      after,
-    ) -> s"the authority limits the rate of requests: $problem${waiting(after)}"
+    RateLimited(problem, after) ->
+      s"the authority limits the rate of requests: $problem${waiting(after)}"
     Refused(problem, after) -> s"the authority refused: $problem${waiting(after)}"
     NoUsableChallenge(name, offered) ->
       s"no challenge for $name can be answered; the authority offers ${offered.mkString(", ")}"
     NotPresented(name, reason) -> s"the challenge for $name could not be shown: $reason"
-    AuthorizationFailed(names) -> names.map(f -> s"$f").mkString(
-      "the authority did not accept ", "; ", ""
-    )
+    AuthorizationFailed(names) ->
+      names.map(f -> s"$f").mkString("the authority did not accept ", "; ", "")
     OrderFailed(problem) -> s"the authority made no certificate: $problem"
     WrongCertificate(reason) -> s"the certificate is not the one asked for: $reason"
     TimeLimitPassed(doing) -> s"the time limit passed while $doing"

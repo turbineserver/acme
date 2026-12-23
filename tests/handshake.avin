@@ -9,25 +9,19 @@ import avin.net.http.Response
 import avin.net.tls.{ChoosingTlsServer, Default, Present, TlsClient, TlsServer, TlsStream}
 import dev.turbineserver.acme.{Challenge, TlsAlpn01}
 
-@test(
-  "a client offering `acme-tls/1` alone is presented the challenge's certificate, and any other the site's"
-)
+@test("a client offering `acme-tls/1` alone is presented the challenge's certificate, and any other the site's")
 handshake()
   val siteKey = generatePrivateKey(EcP256Key)
   val siteCertificate = selfSigned(siteKey, ["localhost"]).ok.get.toPem()
   val key = generatePrivateKey(EcP256Key)
-  val certificate = Challenge(
-    TlsAlpn01,
-    "localhost",
-    "token",
-    "token.thumbprint",
-  ).certificate(key).ok.get.toPem()
+  val certificate =
+    Challenge(TlsAlpn01, "localhost", "token", "token.thumbprint").certificate(key).ok.get.toPem()
   val shown = TlsServer.of(certificate, key.toPem()).ok.get.offer(["acme-tls/1"])
   val source = ChoosingTlsServer(
     TlsServer.of(siteCertificate, siteKey.toPem()).ok.get,
-    hello -> if hello.offersOnly(
-      "acme-tls/1"
-    ) and hello.serverName == Some("localhost") then Present(shown) else Default,
+    hello -> if hello.offersOnly("acme-tls/1")
+        and hello.serverName == Some("localhost") then Present(shown)
+      else Default,
   )
   val server = http.serve("127.0.0.1", 0, _ -> Response.text(200, "ok"), tls = Some(source)).ok.get
   defer server.shutdown()

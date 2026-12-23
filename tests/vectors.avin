@@ -17,19 +17,19 @@ private val RfcProtected = "eyJhbGciOiJFUzI1NiJ9"
 private val RfcPayload =
   "eyJpc3MiOiJqb2UiLA0KICJleHAiOjEzMDA4MTkzODAsDQogImh0dHA6Ly9leGFtcGxlLmNvbS9pc19yb290Ijp0cnVlfQ"
 
-private val RfcSignature = "DtEhU3ljbEg8L38VWAfUAqOyKAM6-Xx-F4GawxaepmXFCgfTjDxw5djxLa8ISlSApmWQxfKTUJqPP3-Kg6NU1Q"
+private val RfcSignature =
+  "DtEhU3ljbEg8L38VWAfUAqOyKAM6-Xx-F4GawxaepmXFCgfTjDxw5djxLa8ISlSApmWQxfKTUJqPP3-Kg6NU1Q"
 
 private rfcJwk() -> Json =
   Json.obj(("kty", Str("EC")), ("crv", Str("P-256")), ("x", Str(RfcX)), ("y", Str(RfcY)))
 
 // The private key, put into PKCS#8 by hand.
 private rfcKey() -> PrivateKey
-  val head = fromHex(
-    "308187020100301306072a8648ce3d020106082a8648ce3d030107046d306b0201010420"
-  ).ok.get
-  val point = fromHex(
-    "a14403420004"
-  ).ok.get ++ fromBase64Url(RfcX).ok.get ++ fromBase64Url(RfcY).ok.get
+  val head =
+    fromHex("308187020100301306072a8648ce3d020106082a8648ce3d030107046d306b0201010420").ok.get
+  val point = fromHex("a14403420004").ok.get
+    ++ fromBase64Url(RfcX).ok.get
+    ++ fromBase64Url(RfcY).ok.get
   privateKeyFromDer(head ++ fromBase64Url(RfcD).ok.get ++ point).ok.get
 
 @test("the authority's check of a signature takes RFC 7515's ES256 example, and not one changed")
@@ -52,9 +52,7 @@ rfcThumbprint()
   )
   assertEq(thumbprintOf(jwk), "NzbLsXh8uDCcd-6MNwXF4W_7noWXFZAfHkxZsRGC9Xs")
 
-@test(
-  "RFC 7515's key given to the client is the `jwk` of its new account, and then its `kid` alone"
-)
+@test("RFC 7515's key given to the client is the `jwk` of its new account, and then its `kid` alone")
 rfcKeyInHeaders()
   val b = Bench(accountKey = rfcKey())
   defer b.stop()
@@ -72,10 +70,6 @@ rfcKeyInHeaders()
 @test("the page of an HTTP-01 challenge is where RFC 8555's example asks for it")
 rfcPath()
   val token = "LoqXcYV8q5ONbJQxbmR7SCTNo3tiAXDfowyjxAjEuX0"
-  val c = Challenge(
-    Http01,
-    "example.org",
-    token,
-    token + ".9jg46WB3rR_AHD-EBXdN7cBkH1WOu0tA3M9fm21mqTI",
-  )
+  val c =
+    Challenge(Http01, "example.org", token, token + ".9jg46WB3rR_AHD-EBXdN7cBkH1WOu0tA3M9fm21mqTI")
   assertEq(c.path, "/.well-known/acme-challenge/LoqXcYV8q5ONbJQxbmR7SCTNo3tiAXDfowyjxAjEuX0")

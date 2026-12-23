@@ -100,9 +100,8 @@ thumbprintOf(jwk: Json) -> string
 
 // The public key of a P-256 JWK.
 keyOf(jwk: Json) -> Result[PublicKey, string]
-  if jwk.get("kty") != Some(Str("EC")) or jwk.get("crv") != Some(Str("P-256")) then return Err(
-    "not a P-256 key"
-  )
+  if jwk.get("kty") != Some(Str("EC")) or jwk.get("crv") != Some(Str("P-256"))
+    return Err("not a P-256 key")
   val x = fromBase64Url(jwk("x").asString.getOrElse("")).mapErr(e -> e.message)?
   val y = fromBase64Url(jwk("y").asString.getOrElse("")).mapErr(e -> e.message)?
   val head = fromHex("3059301306072a8648ce3d020106082a8648ce3d03010703420004").ok.get
@@ -183,9 +182,8 @@ private handlerOf(
               "finalize" -> finalizeOrder(id, signed, books) match
                 Err(response) -> response
                 Ok(asked) ->
-                  val key = if plan.otherKey then generatePrivateKey(
-                    EcP256Key
-                  ).publicKey else asked.key
+                  val key =
+                    if plan.otherKey then generatePrivateKey(EcP256Key).publicKey else asked.key
                   val leaf = certify(
                     root,
                     plan.otherNames.getOrElse(asked.names),
@@ -210,15 +208,17 @@ private handlerOf(
                   Response.bytes(200, chain.utf8, "application/pem-certificate-chain")
               _ -> problem(404, "malformed", s"nothing at $path")
     if what == "GET /directory" then answer
-    else answer.withHeader(
-      "Replay-Nonce",
-      books.with(b -> b.freshNonce()),
-    ).withHeader("Cache-Control", "no-store")
+    else
+      answer.withHeader(
+        "Replay-Nonce",
+        books.with(b -> b.freshNonce()),
+      ).withHeader("Cache-Control", "no-store")
 
 private directoryOf(plan: Plan, base: string) -> Response
-  val meta = if plan.terms then Json.obj(
-    ("termsOfService", Str("https://authority.example/terms"))
-  ) else Json.obj()
+  val meta = if plan.terms then Json.obj((
+    "termsOfService",
+    Str("https://authority.example/terms"),
+  )) else Json.obj()
   Response.json(
     200,
     Json.obj(
@@ -242,9 +242,8 @@ private checkSigned(r: ServerRequest, books: Mutex[Books], base: string) -> Resu
     return Err(problem(415, "malformed", "the content is not application/jose+json"))
   if r.header("User-Agent").isEmpty then return Err(malformed("no User-Agent"))
   val body = json.parse(r.body).mapErr(e -> malformed(e.toString))?
-  if body.keys.sorted != [
-    "payload", "protected", "signature"
-  ] then return Err(malformed("not a flattened JWS"))
+  if body.keys.sorted != ["payload", "protected", "signature"]
+    return Err(malformed("not a flattened JWS"))
   val protectedPart = partOf(body, "protected")?
   val payloadPart = partOf(body, "payload")?
   val signature = partOf(body, "signature")?
@@ -252,9 +251,8 @@ private checkSigned(r: ServerRequest, books: Mutex[Books], base: string) -> Resu
   val payload = fromBase64Url(payloadPart).mapErr(e -> malformed(e.message))?
   val header = json.parse(headerText.toArray()).mapErr(e -> malformed(e.toString))?
   books.with(b -> b.headers = b.headers :+ header.render)
-  if header.get("alg") != Some(Str("ES256")) then return Err(
-    problem(400, "badSignatureAlgorithm", "not ES256")
-  )
+  if header.get("alg") != Some(Str("ES256"))
+    return Err(problem(400, "badSignatureAlgorithm", "not ES256"))
   if header.get("url") != Some(Str(base + r.target)) then
     return Err(problem(401, "unauthorized", s"`url` is not ${base + r.target}"))
   val (jwk, account) = (header.get("jwk"), header.get("kid")) match
@@ -269,16 +267,11 @@ private checkSigned(r: ServerRequest, books: Mutex[Books], base: string) -> Resu
       (at.get.0.jwk, Some(at.get.1))
     _ -> return Err(malformed("one of `jwk` and `kid`"))
   val key = keyOf(jwk).mapErr(e -> problem(400, "badPublicKey", e))?
-  if not es256Holds(
-    key,
-    protectedPart,
-    payloadPart,
-    signature,
-  ) then return Err(malformed("the signature does not hold"))
+  if not es256Holds(key, protectedPart, payloadPart, signature)
+    return Err(malformed("the signature does not hold"))
   val nonce = header.get("nonce").flatMap(n -> n.asString).getOrElse("")
-  if not books.with(b -> b.use(nonce)) then return Err(
-    problem(400, "badNonce", "an unknown nonce, or a used one")
-  )
+  if not books.with(b -> b.use(nonce))
+    return Err(problem(400, "badNonce", "an unknown nonce, or a used one"))
   Ok(Signed(string.fromUtf8Lossy(payload.toArray()), jwk, account))
 
 private accountOf(signed: Signed, plan: Plan, books: Mutex[Books], base: string) -> Response
@@ -288,13 +281,11 @@ private accountOf(signed: Signed, plan: Plan, books: Mutex[Books], base: string)
   known match
     Some(id) -> showMember(200, books.with(b -> b.members(id)), id, base)
     None ->
-      if asked.get("onlyReturnExisting") == Some(Bool(true)) then return problem(
-        400, "accountDoesNotExist", "no account"
-      )
+      if asked.get("onlyReturnExisting") == Some(Bool(true))
+        return problem(400, "accountDoesNotExist", "no account")
       val agreed = asked.get("termsOfServiceAgreed") == Some(Bool(true))
-      if plan.terms and not agreed then return problem(
-        403, "userActionRequired", "the terms are not agreed to"
-      )
+      if plan.terms and not agreed
+        return problem(403, "userActionRequired", "the terms are not agreed to")
       val member = Member(jwk, asked.get("contact"), agreed, "valid")
       val id = books.with(b ->
         b.members = b.members :+ member
@@ -312,9 +303,8 @@ private showMember(status: int, member: Member, id: int, base: string) -> Respon
 
 private orderOf(signed: Signed, plan: Plan, books: Mutex[Books], base: string) -> Response
   val identifiers = json.parse(signed.payload).ok.get("identifiers").asVector.get
-  if not identifiers.forall(i -> i("type") == Str("dns")) then return problem(
-    400, "unsupportedIdentifier", "not DNS"
-  )
+  if not identifiers.forall(i -> i("type") == Str("dns"))
+    return problem(400, "unsupportedIdentifier", "not DNS")
   val names = identifiers.map(i -> i("value").asString.get)
   val id = books.with(b ->
     val from = b.authorizations.length
@@ -347,10 +337,8 @@ private showOrder(id: int, plan: Plan, books: Mutex[Books], base: string, readin
     ("authorizations", Arr(order.authorizations.map(a -> Str(s"$base/authorization/$a")))),
     ("finalize", Str(s"$base/finalize/$id")),
   )
-  val all = if status == "valid" then members :+ (
-    "certificate",
-    Str(s"$base/certificate/$id"),
-  ) else members
+  val all =
+    if status == "valid" then members :+ ("certificate", Str(s"$base/certificate/$id")) else members
   later(Response.json(200, Obj(all).render), status == "processing", plan)
 
 private later(response: Response, undecided: bool, plan: Plan) -> Response = plan.retryAfter match
@@ -452,9 +440,8 @@ private finalizeOrder(id: int, signed: Signed, books: Mutex[Books]) -> Result[As
   val csr = json.parse(signed.payload).ok.get("csr").asString.get
   val der = fromBase64Url(csr).mapErr(e -> problem(400, "badCSR", e.message))?
   val asked = readRequest(der).mapErr(e -> problem(400, "badCSR", e))?
-  if asked.names.sorted != order.names.sorted then return Err(
-    problem(400, "badCSR", "other names than the order's")
-  )
+  if asked.names.sorted != order.names.sorted
+    return Err(problem(400, "badCSR", "other names than the order's"))
   if Some(asked.key.toDer()) == keyOf(signed.jwk).ok.map(k -> k.toDer()) then
     return Err(problem(400, "badCSR", "the account's own key"))
   Ok(asked)

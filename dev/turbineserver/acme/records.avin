@@ -33,9 +33,8 @@ private partOf(url: string) -> string
 // The DNS name `name` as part of a key. A name is safe as it is, its labels of letters, digits and hyphens;
 // one too long to be a file's name with what is added to it goes by its digest, which is no DNS name, having
 // a label over 63 characters.
-private nameOf(
-    name: string
-) -> string = if name.byteLength <= 180 then name else toHex(sha256(name))
+private nameOf(name: string) -> string =
+  if name.byteLength <= 180 then name else toHex(sha256(name))
 
 // -- the account ------------------------------------------------------------------------------------------
 
@@ -75,9 +74,8 @@ private servingIn(text: string, name: string, share: real) -> Result[Serving, st
   val chain = certificatesFromPem(text).mapErr(e -> e.message)?
   val key = privateKeyFromPem(text).mapErr(_ -> "it has no readable private key")?
   val leaf = chain(0)
-  if not leaf.dnsNames.exists(n -> n.toLower == name) then return Err(
-    "its certificate is not for the name"
-  )
+  if not leaf.dnsNames.exists(n -> n.toLower == name)
+    return Err("its certificate is not for the name")
   val server = TlsServer.of(CertificateChain(chain).toPem(), key.toPem()).mapErr(_ ->
     "its private key is not its certificate's")?
   val left = Duration((real(leaf.notAfter.epochMicros - leaf.notBefore.epochMicros) * share).toLong)
@@ -111,15 +109,13 @@ private data ChallengeRecord(
     keyAuthorization: string,
 ) derives JsonEncoder, JsonDecoder
 
-private challengeText(c: Challenge) -> string = json.encode(
-  ChallengeRecord(c.kind.name, c.token, c.keyAuthorization)
-)
+private challengeText(c: Challenge) -> string =
+  json.encode(ChallengeRecord(c.kind.name, c.token, c.keyAuthorization))
 
 private challengeIn(
     text: string,
     name: string,
 ) -> Option[Challenge] = json.decode[ChallengeRecord](text) match
-  Ok(r) -> [Http01, TlsAlpn01].find(k -> k.name == r.kind).map(
-    k -> Challenge(k, name, r.token, r.keyAuthorization)
-  )
+  Ok(r) -> [Http01, TlsAlpn01].find(k -> k.name == r.kind).map(k ->
+    Challenge(k, name, r.token, r.keyAuthorization))
   Err(_) -> None

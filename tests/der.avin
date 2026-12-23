@@ -24,9 +24,11 @@ elements(bytes: Vector[byte]) -> Vector[Element]
     for i in 0..<more do length = length * 256 + int(bytes(at + 2 + i))
     val start = at + 2 + more
     if start + length > bytes.length then fail("a DER element runs past its end")
-    found.addOne(
-      Element(int(bytes(at)), bytes.slice(start, start + length), bytes.slice(at, start + length))
-    )
+    found.addOne(Element(
+      int(bytes(at)),
+      bytes.slice(start, start + length),
+      bytes.slice(at, start + length),
+    ))
     at = start + length
   found.toVector
 
@@ -48,18 +50,12 @@ readRequest(der: Vector[byte]) -> Result[Asked, string]
   val body = outer(0).parts(0)
   val signature = outer(0).parts(2).contents.drop(1)
   val key = publicKeyFromDer(body.parts(2).whole).mapErr(e -> e.message)?
-  if key.verify(
-    EcdsaP256Sha256,
-    body.whole,
-    signature,
-  ) != Ok(true) then return Err("the request is not signed by its key")
+  if key.verify(EcdsaP256Sha256, body.whole, signature) != Ok(true)
+    return Err("the request is not signed by its key")
   // The one attribute's set holds the extensions, of which the one is the subject alternative name.
   val extension = body.parts(3).parts(0).parts(1).parts(0).parts(0).parts
-  if extension(0).contents != [
-    byte(0x55),
-    byte(0x1d),
-    byte(0x11),
-  ] then return Err("no subject alternative name")
+  if extension(0).contents != [byte(0x55), byte(0x1d), byte(0x11)]
+    return Err("no subject alternative name")
   val names = elements(extension.last.contents)(0).parts
   if not names.forall(n -> n.tag == 0x82) then return Err("a name that is no DNS name")
   Ok(Asked(names.map(n -> string.fromUtf8Lossy(n.contents.toArray())), key))
@@ -76,6 +72,7 @@ certify(
   val own = elements(selfSigned(authority, names, validFor, notBefore).ok.get.toDer())(0).parts
   val body = wrap(0x30, own(0).parts.map(e -> e.whole).updated(6, key.toDer()).flatMap(b -> b))
   val signature = authority.sign(EcdsaP256Sha256, body).ok.get
-  certificateFromDer(
-    wrap(0x30, body ++ own(1).whole ++ wrap(0x03, Vector(byte(0)) ++ signature))
-  ).ok.get
+  certificateFromDer(wrap(
+    0x30,
+    body ++ own(1).whole ++ wrap(0x03, Vector(byte(0)) ++ signature),
+  )).ok.get

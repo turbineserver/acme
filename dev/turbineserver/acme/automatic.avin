@@ -97,12 +97,10 @@ class AutoCertificates(
     clock: @sendable () -> Instant = now,
 ): Service, TlsSource
   for limit in [interval, firstRetry, longestRetry, startDelay]
-    if limit <= Duration.Zero then fail(
-      s"automatic certificates with a wait of $limit: it is more than zero"
-    )
-  if kinds.isEmpty then fail(
-    "automatic certificates that answer no kind of challenge: they answer at least one"
-  )
+    if limit <= Duration.Zero
+      fail(s"automatic certificates with a wait of $limit: it is more than zero")
+  if kinds.isEmpty
+    fail("automatic certificates that answer no kind of challenge: they answer at least one")
 
   // The names, each once, in ASCII and lower case.
   val hosts: Vector[string] = hostsOf(names)
@@ -188,18 +186,16 @@ class AutoCertificates(
 
   // The challenge being shown for `site`, by this instance or another.
   private shownFor(site: Site) -> Option[Challenge] =
-    storage.read(keys.challenge(site.name)).ok.flatMap(text -> text).flatMap(
-      text -> challengeIn(text, site.name)
-    )
+    storage.read(keys.challenge(site.name)).ok.flatMap(text -> text).flatMap(text ->
+      challengeIn(text, site.name))
 
   // The server that answers the `tls-alpn-01` challenge being shown for `site`.
   private challengeServer(site: Site) -> Option[TlsServer]
     val challenge = shownFor(site) match
       Some(c) if c.kind == TlsAlpn01 -> c
       _ -> return None
-    if site.answering.load() is Some(
-      (shown, server)
-    ) and shown == challenge.keyAuthorization then return Some(server)
+    if site.answering.load() is Some((shown, server)) and shown == challenge.keyAuthorization
+      return Some(server)
     // The key is for this certificate alone, so each instance has one of its own and none is kept.
     val key = generatePrivateKey(EcP256Key)
     val made = challenge.certificate(key).ok.flatMap(c -> TlsServer.of(c.toPem(), key.toPem()).ok)
@@ -217,10 +213,8 @@ class AutoCertificates(
 
   private challengePage(request: ServerRequest) -> Response =
     hostOf(request).flatMap(h -> siteOf(h)).flatMap(s -> shownFor(s)) match
-      Some(c) if c.kind == Http01 and c.path == request.path -> Response.text(
-        200,
-        c.keyAuthorization,
-      )
+      Some(c) if c.kind == Http01 and c.path == request.path ->
+        Response.text(200, c.keyAuthorization)
       _ -> Response.text(404, "Not Found")
 
   // A handler that sends every request to the same name, path and query by https, with `308`, which keeps
@@ -400,12 +394,8 @@ class AutoCertificates(
       Some(Refused(_, Some(wait))) -> wait
       _ -> Duration.Zero
     val own = backoff(attempts)
-    val failure = CertificateFailure(
-      reason,
-      attempts,
-      at,
-      after(at, if asked > own then asked else own),
-    )
+    val failure =
+      CertificateFailure(reason, attempts, at, after(at, if asked > own then asked else own))
     site.failure.store(Some(failure))
     storage.write(keys.failure(site.name), failureText(failure)) match
       Err(why) -> storageFailed(site, why)
@@ -485,9 +475,8 @@ class AutoCertificates(
 
   private storageFailed(site: Site, reason: string)
     site.troubled.store(true)
-    if site.storageProblem.swap(Some(reason)) != Some(reason) then onEvent(
-      StorageFailed(site.name, reason)
-    )
+    if site.storageProblem.swap(Some(reason)) != Some(reason)
+      onEvent(StorageFailed(site.name, reason))
 
   private damaged(site: Site, key: string, text: string, reason: string)
     if not site.reported.load().contains((key, text))
@@ -510,9 +499,8 @@ private class StoredChallenges(
 private share() -> real = Random.between(LeastLeft, MostLeft)
 
 // `wait` and up to a quarter more.
-private spread(wait: Duration) -> Duration = wait.addOption(
-  Duration(Random.nextLong(wait.micros / 4 + 1))
-).getOrElse(wait)
+private spread(wait: Duration) -> Duration =
+  wait.addOption(Duration(Random.nextLong(wait.micros / 4 + 1))).getOrElse(wait)
 
 // What `error` says, with what caused it.
 private said(error: AcmeError) -> string = error.cause match
@@ -527,9 +515,8 @@ private hostOf(request: ServerRequest) -> Option[string] = request.header("Host"
 // `names` as certificates write them, each once. What cannot be one traps.
 private hostsOf(names: Vector[string]) -> Vector[string]
   for name in names
-    if name.startsWith("*") then fail(
-      s"an automatic certificate for `$name`: a wildcard needs a DNS-01 challenge"
-    )
+    if name.startsWith("*")
+      fail(s"an automatic certificate for `$name`: a wildcard needs a DNS-01 challenge")
   if names.isEmpty then fail("automatic certificates for no names: they are for at least one")
   certificateRequest(generatePrivateKey(EcP256Key), names) match
     Ok(request) -> request.names.map(n -> n match

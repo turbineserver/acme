@@ -25,20 +25,14 @@ class Flaky(dir: string): CertificateStorage
     val bad = trouble.load()
     if not bad.isEmpty and s"$what $key".contains(bad) then Err("the disk is full") else work()
 
-  override read(key: string) -> Result[Option[string], string] = guarded(
-    key,
-    "read",
-    () -> inner.read(key),
-  )
+  override read(key: string) -> Result[Option[string], string] =
+    guarded(key, "read", () -> inner.read(key))
 
   override write(key: string, text: string) -> Result[unit, string] =
     guarded(key, "write", () -> inner.write(key, text))
 
-  override remove(key: string) -> Result[unit, string] = guarded(
-    key,
-    "remove",
-    () -> inner.remove(key),
-  )
+  override remove(key: string) -> Result[unit, string] =
+    guarded(key, "remove", () -> inner.remove(key))
 
   override lock(key: string) -> Result[Close, string] = guarded(key, "lock", () -> inner.lock(key))
 
@@ -46,9 +40,9 @@ private val Nobody = "http://127.0.0.1:1/directory"
 
 // An authority that refuses `localhost` while `refusing` is set.
 private refusingWhile(refusing: Atomic[bool]) -> Plan = Plan(intercept = (path, _) ->
-  if refusing.load() and path.startsWith("/order") then Some(
-    problem(403, "rejectedIdentifier", "not this one")
-  )
+  if refusing.load() and path.startsWith("/order") then Some(problem(
+    403, "rejectedIdentifier", "not this one"
+  ))
   else None)
 
 @test("a failure is told of, waits longer each time, and is remembered by the next start")
@@ -162,9 +156,7 @@ failingRenewal()
   assert(not certificates.allValid())
   assert(presentedAt(server.port(), "localhost").isOk)
 
-@test(
-  "with the authority down, a start presents the stored certificate, and has none to present without one"
-)
+@test("with the authority down, a start presents the stored certificate, and has none to present without one")
 authorityDown()
   val w = World()
   defer w.stop()
@@ -257,9 +249,7 @@ damagedStorage()
   assertEq(w.events().drop(told).map(e -> e is Damaged(_, _, _)), [true, false])
   assert(last.allValid())
 
-@test(
-  "an instance that has the certificate puts it back where the stored one is damaged, with no order"
-)
+@test("an instance that has the certificate puts it back where the stored one is damaged, with no order")
 putBack()
   val w = World()
   defer w.stop()
@@ -296,9 +286,7 @@ fileModes()
       assertEq((dir, fs.permissions(s"${w.dir}/$dir").ok.get), (dir, 0o700))
   assertEq(fs.permissions(w.dir), Ok(0o700))
 
-@test(
-  "a directory that was there keeps its permissions, and one that cannot be made fails the start"
-)
+@test("a directory that was there keeps its permissions, and one that cannot be made fails the start")
 rootDirectory()
   val w = World()
   defer w.stop()
@@ -377,9 +365,7 @@ unsaved()
   certificates.check()
   assertEq(w.orders(), 0)
 
-@test(
-  "a certificate that could not be stored is presented all the same, and stored at a later look"
-)
+@test("a certificate that could not be stored is presented all the same, and stored at a later look")
 storedLater()
   val w = World()
   defer w.stop()
@@ -410,9 +396,10 @@ class OnlyWrites(dir: string): CertificateStorage
   override read(key: string) -> Result[Option[string], string] = inner.read(key)
 
   override write(key: string, text: string) -> Result[unit, string] =
-    if failing.load() and key.endsWith(".pem") then Err(
-      "the disk is full"
-    ) else inner.write(key, text)
+    if failing.load() and key.endsWith(".pem")
+      Err("the disk is full")
+    else
+      inner.write(key, text)
 
   override remove(key: string) -> Result[unit, string] = inner.remove(key)
 
@@ -488,19 +475,15 @@ noKeysShown()
   fs.remove(file).ok.get
   w.certificates().check()
   val shown = s"${w.events()} ${certificates.status()} ${certificates.status()(0).toString}"
-  val key = text.slice(
-    text.indexOf("-----BEGIN PRIVATE KEY-----") + 28,
-    text.byteLength,
-  ).slice(0, 40)
+  val key =
+    text.slice(text.indexOf("-----BEGIN PRIVATE KEY-----") + 28, text.byteLength).slice(0, 40)
   assert(w.events().count(e -> e is Damaged(_, _, _)) == 2)
   assert(not shown.contains("PRIVATE"))
   assert(not shown.contains(key))
 
 // -- port 80 ----------------------------------------------------------------------------------------------
 
-@test(
-  "a request on port 80 is sent to the same place by https, and only for a name that is the program's"
-)
+@test("a request on port 80 is sent to the same place by https, and only for a name that is the program's")
 redirected()
   val w = World()
   defer w.stop()

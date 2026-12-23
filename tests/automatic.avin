@@ -23,9 +23,7 @@ import dev.turbineserver.turbine.lifecycle
 private serialAt(port: int, name: string = "localhost") -> string =
   presentedAt(port, name).map(p -> p.certificate.serialNumber.toString).ok.get
 
-@test(
-  "a server gets its first certificate once it listens, by a challenge answered in its own handshakes"
-)
+@test("a server gets its first certificate once it listens, by a challenge answered in its own handshakes")
 firstCertificate()
   val w = World()
   defer w.stop()
@@ -59,9 +57,7 @@ firstCertificate()
   assert(not w.has("/challenges/"))
   assert(not w.has("/failures/"))
 
-@test(
-  "HTTP-01 challenges are answered on port 80 while they are shown, and a page that is none is not found"
-)
+@test("HTTP-01 challenges are answered on port 80 while they are shown, and a page that is none is not found")
 pagesOnPort80()
   val w = World()
   defer w.stop()
@@ -77,9 +73,7 @@ pagesOnPort80()
     assertEq(http.send(Request("GET", url + path, [("Host", "localhost")])).ok.get.status, 404)
   pages.stop().ok.get
 
-@test(
-  "a program started again presents the certificate it has, without asking the authority anything"
-)
+@test("a program started again presents the certificate it has, without asking the authority anything")
 restarted()
   val w = World()
   defer w.stop()
@@ -138,9 +132,7 @@ private storeOwn(w: World) -> string
   fs.writeText(w.file("/certificates/"), pem + key.toPem()).ok.get
   pem
 
-@test(
-  "a certificate with a third of its life left is renewed, and a connection made before goes on"
-)
+@test("a certificate with a third of its life left is renewed, and a connection made before goes on")
 renewed()
   val w = World()
   defer w.stop()
@@ -150,11 +142,8 @@ renewed()
   val pem = storeOwn(w)
   certificates.check()
   assert(w.events().last is PickedUp(_, _))
-  val old = TlsStream.connect(
-    "localhost",
-    server.port(),
-    TlsClient().trust(pem).offer(["http/1.1"]),
-  ).ok.get
+  val old =
+    TlsStream.connect("localhost", server.port(), TlsClient().trust(pem).offer(["http/1.1"])).ok.get
   old.setTimeout(seconds(10)).ok.get
   val before = serialAt(server.port())
   w.pass(55.days)
@@ -267,10 +256,8 @@ otherNames()
   assertEq(presentedAt(server.port(), "localhost").err, Some("alert 112"))
   certificates.check()
   assert(presentedAt(server.port(), "localhost").isOk)
-  for name in ["other.example", ""] do assertEq(
-    presentedAt(server.port(), name).err,
-    Some("alert 112"),
-  )
+  for name in ["other.example", ""]
+    assertEq(presentedAt(server.port(), name).err, Some("alert 112"))
   for name in ["localhost", "other.example"]
     assertEq(presentedAt(server.port(), name, ["acme-tls/1"]).err, Some("alert 112"))
 

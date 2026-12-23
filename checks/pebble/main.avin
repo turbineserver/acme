@@ -78,13 +78,10 @@ main(args: Vector[string]) -> int
         eprintln(s"FAIL api-certs: $reason")
         1
   if args.length != 5
-    eprintln(
-      "usage: check obtain|renew <directory URL> <API root PEM> <issuing root PEM> <storage dir>"
-    )
+    eprintln("usage: check obtain|renew <directory URL> <API root PEM> <issuing root PEM> <storage dir>")
     return 2
-  val roots = fs.readText(args(2)).flatMap(
-    api -> fs.readText(args(3)).map(issuing -> (api, issuing))
-  )
+  val roots =
+    fs.readText(args(2)).flatMap(api -> fs.readText(args(3)).map(issuing -> (api, issuing)))
   val (apiRoot, issuingRoot) = roots match
     Ok(found) -> found
     Err(e) ->
@@ -144,9 +141,7 @@ private obtain(setup: Setup) -> Result[unit, string]
   alpnServer.shutdown()
   alpn.stop()?
 
-  println(
-    s"2. http-01: a certificate for $HttpName, the challenge answered by `answering(redirecting)` on port $HttpPort"
-  )
+  println(s"2. http-01: a certificate for $HttpName, the challenge answered by `answering(redirecting)` on port $HttpPort")
   val byHttp = certificates(setup, seen, [HttpName], [Http01])
   byHttp.start()?
   val port80 = http.serve(
@@ -159,9 +154,7 @@ private obtain(setup: Setup) -> Result[unit, string]
   waitFor(s"a certificate for $HttpName", seconds(60), () -> seen.obtained(HttpName) == 1)?
   // The name resolves only for Pebble, so the request goes to the loopback with the name as its `Host`.
   val plain = TcpStream.connect("127.0.0.1", HttpPort, seconds(10)).mapErr(e -> e.message)?
-  plain.writeText(
-    s"GET /shop?q=1 HTTP/1.1\r\nHost: $HttpName\r\nConnection: close\r\n\r\n"
-  ).mapErr(e -> e.message)?
+  plain.writeText(s"GET /shop?q=1 HTTP/1.1\r\nHost: $HttpName\r\nConnection: close\r\n\r\n").mapErr(e -> e.message)?
   val answer = string.fromUtf8Lossy(plain.readAll().mapErr(e -> e.message)?)
   _ = plain.close()
   expect(
@@ -197,9 +190,7 @@ private obtain(setup: Setup) -> Result[unit, string]
   expect(again.obtained(AlpnName) + again.obtained(HttpName) == 0, "no certificate is obtained")?
   bothServer.shutdown()
   both.stop()?
-  println(
-    s"   clients of the authority made by the first instances: ${seen.clients.load()}, by the second: 0"
-  )
+  println(s"   clients of the authority made by the first instances: ${seen.clients.load()}, by the second: 0")
   Ok(())
 
 private renew(setup: Setup) -> Result[unit, string]
@@ -212,18 +203,14 @@ private renew(setup: Setup) -> Result[unit, string]
   val first = stored(setup, AlpnName)?
   val status = alpn.status()(0)
   val lifetime = first.notAfter - first.notBefore
-  println(
-    s"   first: serial ${first.serialNumber}, lifetime $lifetime, renewed at ${status.renewAt.get}"
-  )
+  println(s"   first: serial ${first.serialNumber}, lifetime $lifetime, renewed at ${status.renewAt.get}")
   presented(setup, AlpnName)?
   waitFor(s"the renewal of $AlpnName", lifetime + seconds(30), () -> seen.obtained(AlpnName) == 2)?
   val second = stored(setup, AlpnName)?
   expect(second.serialNumber != first.serialNumber, "the renewed certificate is another")?
   expect(second.notAfter > first.notAfter, "the renewed certificate ends later")?
   expect(now() < first.notAfter, "the renewal came before the first certificate ended")?
-  println(
-    s"   second: serial ${second.serialNumber}, until ${second.notAfter}, obtained before ${first.notAfter}"
-  )
+  println(s"   second: serial ${second.serialNumber}, until ${second.notAfter}, obtained before ${first.notAfter}")
   presented(setup, AlpnName)?
   server.shutdown()
   alpn.stop()?
@@ -246,18 +233,15 @@ private presented(setup: Setup, name: string) -> Result[unit, string]
   val leaf = certificateFromDer(sent(0)).mapErr(e -> e.message)?
   val kept = stored(setup, name)?
   expect(leaf.toDer() == kept.toDer(), s"the certificate sent for $name is the one stored")?
-  println(
-    s"   presented for $name: serial ${kept.serialNumber}, until ${kept.notAfter}, issued by ${kept.issuer}"
-  )
+  println(s"   presented for $name: serial ${kept.serialNumber}, until ${kept.notAfter}, issued by ${kept.issuer}")
   Ok(())
 
 // The certificate the storage holds for `name`.
 private stored(setup: Setup, name: string) -> Result[Certificate, string]
   val files = fs.glob(s"${setup.storageDir}/authority-*/certificates/$name.pem")
   if files.length != 1 then return Err(s"one certificate stored for $name, not ${files.length}")
-  val chain = certificatesFromPem(
-    fs.readText(files(0)).mapErr(e -> e.message)?
-  ).mapErr(e -> e.message)?
+  val chain =
+    certificatesFromPem(fs.readText(files(0)).mapErr(e -> e.message)?).mapErr(e -> e.message)?
   if chain.isEmpty then Err(s"no certificate in ${files(0)}") else Ok(chain(0))
 
 private waitFor(what: string, limit: Duration, done: () -> bool) -> Result[unit, string]

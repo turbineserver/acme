@@ -63,9 +63,8 @@ class DirectoryStorage(val root: string): CertificateStorage
     if open then said(fs.setPermissions(file, 0o600))?
     said(fs.writeTextAtomic(file, text, mode = 0o600))
 
-  override remove(key: string) -> Result[unit, string] = said(
-    fs.removeIfExists(fileOf(key)?).map(_ -> ())
-  )
+  override remove(key: string) -> Result[unit, string] =
+    said(fs.removeIfExists(fileOf(key)?).map(_ -> ()))
 
   override lock(key: string) -> Result[Close, string]
     val file = fileOf(s"$LockPart/$key")? + ".lock"
@@ -74,9 +73,10 @@ class DirectoryStorage(val root: string): CertificateStorage
 
   // The file of `key`, which is under `root` whatever the key.
   private fileOf(key: string) -> Result[string, string] =
-    if isStorageKey(key) then Ok(s"$root/$key") else Err(
-      s"`$key` is not a key of a certificate storage"
-    )
+    if isStorageKey(key)
+      Ok(s"$root/$key")
+    else
+      Err(s"`$key` is not a key of a certificate storage")
 
   // Makes `root` and the directories `key` is in.
   private makeParents(key: string) -> Result[unit, IoError]

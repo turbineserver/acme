@@ -9,8 +9,8 @@ import avin.threads.{Atomic, sleep}
 import avin.time.{Duration, Instant, millis, monotonic, now, seconds}
 
 import dev.turbineserver.acme.{
-  AcmeClient, Authority, AutoCertificates, CertificateEvent, CertificateStorage, ChallengeKind, DirectoryStorage,
-  TlsAlpn01
+  AcmeClient, Authority, AutoCertificates, CertificateEvent, CertificateStorage, ChallengeKind,
+  DirectoryStorage, TlsAlpn01
 }
 
 import dev.turbineserver.turbine.{RouteTable, get, router}
@@ -24,7 +24,7 @@ table() -> RouteTable
 // Waits until `what` holds, and fails where it does not for ten seconds.
 eventually(what: () -> bool)
   val until = monotonic() + seconds(10)
-  while !what()
+  while not what()
     if monotonic() > until then fail("what was waited for did not come")
     sleep(millis(5))
 
@@ -48,7 +48,7 @@ class World(plan: Plan = Plan()): Sendable
       kinds: Vector[ChallengeKind] = [TlsAlpn01],
       storage: CertificateStorage = DirectoryStorage(dir),
       url: string = authority.directory,
-      agreesToTerms: bool = true
+      agreesToTerms: bool = true,
   ) -> AutoCertificates
     val clock = time
     val seen = told
@@ -63,7 +63,7 @@ class World(plan: Plan = Plan()): Sendable
       clientOf = (a, k) -> AcmeClient(a, k, timeLimit = seconds(20), pollInterval = millis(10)),
       interval = millis(20),
       startDelay = seconds(30),
-      clock = () -> clock.load()
+      clock = () -> clock.load(),
     )
 
   // Serves `certificates` where the authority looks from now on.
@@ -94,7 +94,12 @@ class World(plan: Plan = Plan()): Sendable
 private filesUnder(dir: string) -> Vector[string] = fs.list(dir).ok.getOrElse(Vector()).flatMap(e ->
   if fs.isDir(e.path) then filesUnder(e.path) else [e.path])
 
-private authorityOf(plan: Plan, time: Atomic[Instant], tlsPort: Atomic[int], httpPort: Atomic[int]) -> FakeAuthority =
+private authorityOf(
+    plan: Plan,
+    time: Atomic[Instant],
+    tlsPort: Atomic[int],
+    httpPort: Atomic[int],
+) -> FakeAuthority =
   FakeAuthority(
     plan with {clock = () -> time.load()},
     () -> s"http://127.0.0.1:${httpPort.load()}",

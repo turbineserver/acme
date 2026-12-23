@@ -11,8 +11,8 @@ import avin.threads.Mutex
 import avin.time.{Duration, millis, seconds}
 
 import dev.turbineserver.acme.{
-  Account, AcmeClient, AcmeError, Authority, CertificateChain, Challenge, ChallengeKind, ChallengeResponder, Http01,
-  TlsAlpn01
+  Account, AcmeClient, AcmeError, Authority, CertificateChain, Challenge, ChallengeKind,
+  ChallengeResponder, Http01, TlsAlpn01
 }
 
 // The challenges shown now, and all that was presented and withdrawn, in order.
@@ -26,7 +26,9 @@ class Site(val kinds: Vector[ChallengeKind] = [Http01], broken: string = ""): Ch
   val url: string = s"http://127.0.0.1:${server.port()}"
 
   override present(challenge: Challenge) -> Result[unit, string]
-    showing.update(s -> Showing(s.now :+ challenge, s.events :+ s"present ${challenge.kind} ${challenge.name}"))
+    showing.update(
+      s -> Showing(s.now :+ challenge, s.events :+ s"present ${challenge.kind} ${challenge.name}")
+    )
     if challenge.name == broken then Err("the disk is full") else Ok(())
 
   override withdraw(challenge: Challenge)
@@ -36,7 +38,7 @@ class Site(val kinds: Vector[ChallengeKind] = [Http01], broken: string = ""): Ch
   // The certificate presented for a name, as PEM.
   certificates() -> @sendable (string) -> Option[string]
     val from = showing
-    name -> from.get().now.find(c -> c.kind == TlsAlpn01 && c.name == name).map(c ->
+    name -> from.get().now.find(c -> c.kind == TlsAlpn01 and c.name == name).map(c ->
       c.certificate(generatePrivateKey(EcP256Key)).ok.get.toPem())
 
   events() -> Vector[string] = showing.get().events
@@ -45,13 +47,15 @@ class Site(val kinds: Vector[ChallengeKind] = [Http01], broken: string = ""): Ch
   isTidy() -> bool
     val all = showing.get()
     val withdrawn = all.events.filter(e -> e.startsWith("withdraw "))
-    all.now.isEmpty && all.events.nonEmpty && withdrawn.length * 2 == all.events.length
-      && withdrawn.distinct.length == withdrawn.length
+    all.now.isEmpty and all.events.nonEmpty and withdrawn.length * 2 == all.events.length
+      and withdrawn.distinct.length == withdrawn.length
 
   stop() = server.shutdown()
 
 private pagesOf(showing: Mutex[Showing]) -> http.Handler = r ->
-  showing.get().now.find(c -> c.kind == Http01 && c.path == r.path && r.header("Host") == Some(c.name)) match
+  showing.get().now.find(
+    c -> c.kind == Http01 and c.path == r.path and r.header("Host") == Some(c.name)
+  ) match
     Some(c) -> Response.text(200, c.keyAuthorization)
     None -> Response.text(404, "nothing here")
 
@@ -65,7 +69,7 @@ class Bench(
     timeLimit: Duration = seconds(20),
     requestTimeout: Duration = seconds(10),
     maxResponseBytes: long = 1048576,
-    val accountKey: PrivateKey = generatePrivateKey(EcP256Key)
+    val accountKey: PrivateKey = generatePrivateKey(EcP256Key),
 )
   val site = Site(kinds, broken)
   private val pages = site.url
@@ -76,7 +80,7 @@ class Bench(
     timeLimit = timeLimit,
     requestTimeout = requestTimeout,
     pollInterval = millis(10),
-    maxResponseBytes = maxResponseBytes
+    maxResponseBytes = maxResponseBytes,
   )
   val certificateKey: PrivateKey = generatePrivateKey(EcP256Key)
 

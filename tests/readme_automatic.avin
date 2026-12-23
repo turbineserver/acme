@@ -7,7 +7,8 @@ import avin.net.http.ServerListen
 import avin.net.tls.TlsServer
 
 import dev.turbineserver.acme.{
-  AutoCertificates, CertificateEvent, DirectoryStorage, LetsEncryptStaging, Http01, TlsAlpn01, logEvent
+  AutoCertificates, CertificateEvent, DirectoryStorage, LetsEncryptStaging, Http01, TlsAlpn01,
+  logEvent
 }
 
 import dev.turbineserver.turbine.{RouteTable, get, lifecycle, router}
@@ -17,7 +18,7 @@ readmeAutomaticMain()
     ["example.com", "www.example.com"],
     "admin@example.com",
     DirectoryStorage("/var/lib/shop/certificates"),
-    agreesToTerms = true
+    agreesToTerms = true,
   )
   val site = router
     get("/", () -> "Hello over https")
@@ -41,7 +42,9 @@ readmeStaging(usual: TlsServer)
       if e.isTrouble then eprintln(s"page the operator: $e")
   )
   for s in certificates.status()
-    println(s"${s.name}: until ${s.notAfter}, renewed at ${s.renewAt}, ${s.failure.map(f -> f.reason)}")
+    println(
+      s"${s.name}: until ${s.notAfter}, renewed at ${s.renewAt}, ${s.failure.map(f -> f.reason)}"
+    )
 
 readmeSharing(certificates: AutoCertificates, table: RouteTable)
   val sharing = ListenOptions(reusePort = true, connections = ServerListen.connections)

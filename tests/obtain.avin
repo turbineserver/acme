@@ -8,7 +8,10 @@ import avin.net.http.Tls
 import avin.net.tls.{TlsClient, TlsServer}
 import avin.time.{millis, monotonic, now, seconds}
 import dev.avinlang.json.{Arr, Str}
-import dev.turbineserver.acme.{AcmeClient, Account, Authority, HttpFailed, Http01, TermsNotAgreed, TlsAlpn01}
+
+import dev.turbineserver.acme.{
+  AcmeClient, Account, Authority, HttpFailed, Http01, TermsNotAgreed, TlsAlpn01
+}
 
 @test("an HTTP-01 challenge is answered, and the chain is for the name and the key asked for")
 overHttp()
@@ -27,7 +30,10 @@ overTls()
   val b = Bench(kinds = [TlsAlpn01])
   defer b.stop()
   assertEq(b.obtain(["www.example.com"]).ok.get.leaf.dnsNames, ["www.example.com"])
-  assertEq(b.site.events(), ["present tls-alpn-01 www.example.com", "withdraw tls-alpn-01 www.example.com"])
+  assertEq(
+    b.site.events(),
+    ["present tls-alpn-01 www.example.com", "withdraw tls-alpn-01 www.example.com"],
+  )
 
 @test("the first of the responder's kinds that the authority offers is the one answered")
 kindsInOrder()
@@ -54,7 +60,10 @@ severalNames()
 alreadyValid()
   val b = Bench(Plan(valid = ["old.example"]))
   defer b.stop()
-  assertEq(b.obtain(["old.example", "new.example"]).ok.get.leaf.dnsNames, ["old.example", "new.example"])
+  assertEq(
+    b.obtain(["old.example", "new.example"]).ok.get.leaf.dnsNames,
+    ["old.example", "new.example"],
+  )
   assertEq(b.site.events(), ["present http-01 new.example", "withdraw http-01 new.example"])
 
 @test("an order whose names are all authorized is finalized at once")
@@ -131,9 +140,11 @@ noTerms()
   defer b.stop()
   assertEq(b.client.termsOfService(), Ok(None))
   assertEq(b.client.register([], agreesToTerms = false).ok.get.contacts, [])
-  assert(!b.authority.members()(0).agreed)
+  assert(not b.authority.members()(0).agreed)
 
-@test("an authority of its own root is reached over TLS by a client that trusts the root, and by no other")
+@test(
+  "an authority of its own root is reached over TLS by a client that trusts the root, and by no other"
+)
 privateAuthority()
   val site = Site()
   defer site.stop()
@@ -143,7 +154,7 @@ privateAuthority()
     Plan(),
     () -> site.url,
     site.certificates(),
-    Some(TlsServer.of(root, key.toPem()).ok.get)
+    Some(TlsServer.of(root, key.toPem()).ok.get),
   )
   defer authority.stop()
   val accountKey = generatePrivateKey(EcP256Key)

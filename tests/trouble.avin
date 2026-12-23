@@ -12,7 +12,8 @@ import avin.threads.Atomic
 import avin.time.{Duration, Instant, days, hours, minutes, monotonic, seconds}
 
 import dev.turbineserver.acme.{
-  AutoCertificates, CertificateStorage, Damaged, DirectoryStorage, Failed, Obtained, RateLimited, StorageFailed
+  AutoCertificates, CertificateStorage, Damaged, DirectoryStorage, Failed, Obtained, RateLimited,
+  StorageFailed
 }
 
 // The storage in `dir`, which fails what it is asked of a key with `trouble` in it, where that is not empty.
@@ -22,14 +23,22 @@ class Flaky(dir: string): CertificateStorage
 
   private guarded[T](key: string, what: string, work: () -> Result[T, string]) -> Result[T, string]
     val bad = trouble.load()
-    if !bad.isEmpty && s"$what $key".contains(bad) then Err("the disk is full") else work()
+    if not bad.isEmpty and s"$what $key".contains(bad) then Err("the disk is full") else work()
 
-  override read(key: string) -> Result[Option[string], string] = guarded(key, "read", () -> inner.read(key))
+  override read(key: string) -> Result[Option[string], string] = guarded(
+    key,
+    "read",
+    () -> inner.read(key),
+  )
 
   override write(key: string, text: string) -> Result[unit, string] =
     guarded(key, "write", () -> inner.write(key, text))
 
-  override remove(key: string) -> Result[unit, string] = guarded(key, "remove", () -> inner.remove(key))
+  override remove(key: string) -> Result[unit, string] = guarded(
+    key,
+    "remove",
+    () -> inner.remove(key),
+  )
 
   override lock(key: string) -> Result[Close, string] = guarded(key, "lock", () -> inner.lock(key))
 
@@ -37,7 +46,9 @@ private val Nobody = "http://127.0.0.1:1/directory"
 
 // An authority that refuses `localhost` while `refusing` is set.
 private refusingWhile(refusing: Atomic[bool]) -> Plan = Plan(intercept = (path, _) ->
-  if refusing.load() && path.startsWith("/order") then Some(problem(403, "rejectedIdentifier", "not this one"))
+  if refusing.load() and path.startsWith("/order") then Some(
+    problem(403, "rejectedIdentifier", "not this one")
+  )
   else None)
 
 @test("a failure is told of, waits longer each time, and is remembered by the next start")
@@ -59,7 +70,7 @@ backedOff()
     other -> fail(s"$other")
 
   // A program that starts over and over asks no more often.
-  for _ in 0 ..< 3
+  for _ in 0..<3
     val again = w.certificates()
     again.start().ok.get
     assertEq(again.status()(0).failure, Some(failure))
@@ -87,14 +98,14 @@ backedOff()
   for c in [first, second]
     assertEq(c.status()(0).failure, None)
     assert(c.allValid())
-  assert(!w.has("/failures/"))
+  assert(not w.has("/failures/"))
 
 @test("the wait after a failure grows to a limit")
 limitedWait()
   val w = World(refusingWhile(Atomic(true)))
   defer w.stop()
   val certificates = w.certificates()
-  for _ in 0 ..< 12
+  for _ in 0..<12
     certificates.check()
     w.pass(8.hours)
   assertEq(w.orders(), 12)
@@ -106,7 +117,7 @@ limitedWait()
 limitedByRate()
   val limiting = Atomic(true)
   val w = World(Plan(intercept = (path, _) ->
-    if limiting.load() && path == "/order" then
+    if limiting.load() and path == "/order" then
       Some(problem(429, "rateLimited", "too many certificates").withHeader("Retry-After", "86400"))
     else None))
   defer w.stop()
@@ -141,14 +152,19 @@ failingRenewal()
   assertEq(w.orders(), 2)
   assertEq(certificates.status()(0).failure.map(f -> f.attempts), Some(1))
   assert(certificates.allValid())
-  assertEq(presentedAt(server.port(), "localhost").ok.get.certificate.serialNumber, before.serialNumber)
+  assertEq(
+    presentedAt(server.port(), "localhost").ok.get.certificate.serialNumber,
+    before.serialNumber,
+  )
   // Past its end it is presented still, and is valid no longer.
   w.pass(30.days)
   certificates.check()
-  assert(!certificates.allValid())
+  assert(not certificates.allValid())
   assert(presentedAt(server.port(), "localhost").isOk)
 
-@test("with the authority down, a start presents the stored certificate, and has none to present without one")
+@test(
+  "with the authority down, a start presents the stored certificate, and has none to present without one"
+)
 authorityDown()
   val w = World()
   defer w.stop()
@@ -162,7 +178,8 @@ authorityDown()
   val down = w.certificates(url = Nobody)
   down.check()
   assert(w.events().last is Failed(_, _, Some(_)))
-  val place = fs.list(w.dir).ok.get.find(e -> e.name.contains("127.0.0.1-1-directory")).get.path + "/certificates"
+  val place = fs.list(w.dir).ok.get.find(e -> e.name.contains("127.0.0.1-1-directory")).get.path
+    + "/certificates"
   val without = w.serve(down)
   assertEq(presentedAt(without.port(), "localhost").err, Some("alert 112"))
   without.shutdown()
@@ -199,7 +216,7 @@ damagedStorage()
     good.slice(0, good.byteLength - 40),
     chain,
     chain + other.toPem(),
-    elsewhere
+    elsewhere,
   )
   for text in bad
     fs.writeText(file, text).ok.get
@@ -229,7 +246,10 @@ damagedStorage()
     assert(again.allValid())
 
   fs.createDirAll(w.file("/account.json").stripSuffix("account.json") + "failures").ok.get
-  fs.writeText(w.file("/account.json").stripSuffix("account.json") + "failures/localhost.json", "{\"reason\":").ok.get
+  fs.writeText(
+    w.file("/account.json").stripSuffix("account.json") + "failures/localhost.json",
+    "{\"reason\":",
+  ).ok.get
   fs.remove(file).ok.get
   val told = w.events().length
   val last = w.certificates()
@@ -237,7 +257,9 @@ damagedStorage()
   assertEq(w.events().drop(told).map(e -> e is Damaged(_, _, _)), [true, false])
   assert(last.allValid())
 
-@test("an instance that has the certificate puts it back where the stored one is damaged, with no order")
+@test(
+  "an instance that has the certificate puts it back where the stored one is damaged, with no order"
+)
 putBack()
   val w = World()
   defer w.stop()
@@ -274,7 +296,9 @@ fileModes()
       assertEq((dir, fs.permissions(s"${w.dir}/$dir").ok.get), (dir, 0o700))
   assertEq(fs.permissions(w.dir), Ok(0o700))
 
-@test("a directory that was there keeps its permissions, and one that cannot be made fails the start")
+@test(
+  "a directory that was there keeps its permissions, and one that cannot be made fails the start"
+)
 rootDirectory()
   val w = World()
   defer w.stop()
@@ -290,7 +314,19 @@ storageKeys()
   val w = World()
   defer w.stop()
   val storage = DirectoryStorage(w.dir)
-  for key in ["", "/etc/passwd", "../out", "a/../../out", "a//b", "a/", ".hidden", "A", "a b", "a\u{0}b", "é"]
+  for key in [
+    "",
+    "/etc/passwd",
+    "../out",
+    "a/../../out",
+    "a//b",
+    "a/",
+    ".hidden",
+    "A",
+    "a b",
+    "a\u{0}b",
+    "é",
+  ]
     assert(storage.read(key).isErr)
     assert(storage.write(key, "x").isErr)
     assert(storage.remove(key).isErr)
@@ -341,7 +377,9 @@ unsaved()
   certificates.check()
   assertEq(w.orders(), 0)
 
-@test("a certificate that could not be stored is presented all the same, and stored at a later look")
+@test(
+  "a certificate that could not be stored is presented all the same, and stored at a later look"
+)
 storedLater()
   val w = World()
   defer w.stop()
@@ -353,7 +391,7 @@ storedLater()
   assertEq(w.orders(), 1)
   assert(presentedAt(server.port(), "localhost").isOk)
   assert(certificates.status()(0).storageProblem.isDefined)
-  assert(!w.has(".pem") || !w.files().exists(f -> f.endsWith(".pem")))
+  assert(not w.has(".pem") or not w.files().exists(f -> f.endsWith(".pem")))
   // Another start finds no certificate, and an attempt that has not ended well: it does not order at once.
   w.certificates().check()
   assertEq(w.orders(), 1)
@@ -362,7 +400,7 @@ storedLater()
   assertEq(w.orders(), 1)
   assert(w.files().exists(f -> f.endsWith(".pem")))
   assertEq(certificates.status()(0).storageProblem, None)
-  assert(!w.has("/failures/"))
+  assert(not w.has("/failures/"))
 
 // The storage in `dir`, which takes no certificate while `failing` is set.
 class OnlyWrites(dir: string): CertificateStorage
@@ -372,7 +410,9 @@ class OnlyWrites(dir: string): CertificateStorage
   override read(key: string) -> Result[Option[string], string] = inner.read(key)
 
   override write(key: string, text: string) -> Result[unit, string] =
-    if failing.load() && key.endsWith(".pem") then Err("the disk is full") else inner.write(key, text)
+    if failing.load() and key.endsWith(".pem") then Err(
+      "the disk is full"
+    ) else inner.write(key, text)
 
   override remove(key: string) -> Result[unit, string] = inner.remove(key)
 
@@ -448,14 +488,19 @@ noKeysShown()
   fs.remove(file).ok.get
   w.certificates().check()
   val shown = s"${w.events()} ${certificates.status()} ${certificates.status()(0).toString()}"
-  val key = text.slice(text.indexOf("-----BEGIN PRIVATE KEY-----") + 28, text.byteLength).slice(0, 40)
+  val key = text.slice(
+    text.indexOf("-----BEGIN PRIVATE KEY-----") + 28,
+    text.byteLength,
+  ).slice(0, 40)
   assert(w.events().count(e -> e is Damaged(_, _, _)) == 2)
-  assert(!shown.contains("PRIVATE"))
-  assert(!shown.contains(key))
+  assert(not shown.contains("PRIVATE"))
+  assert(not shown.contains(key))
 
 // -- port 80 ----------------------------------------------------------------------------------------------
 
-@test("a request on port 80 is sent to the same place by https, and only for a name that is the program's")
+@test(
+  "a request on port 80 is sent to the same place by https, and only for a name that is the program's"
+)
 redirected()
   val w = World()
   defer w.stop()
@@ -470,11 +515,20 @@ redirected()
   assertEq(ask("GET", "example.com", "/"), (308, "https://example.com/"))
   assertEq(
     ask("GET", "www.example.com:80", "/a%2Fb/%C3%A9?q=1&r=a%20b"),
-    (308, "https://www.example.com/a%2Fb/%C3%A9?q=1&r=a%20b")
+    (308, "https://www.example.com/a%2Fb/%C3%A9?q=1&r=a%20b"),
   )
   assertEq(ask("POST", "EXAMPLE.com.", "/form?"), (308, "https://example.com/form?"))
-  assertEq(ask("GET", "example.com", "//evil.example/x"), (308, "https://example.com//evil.example/x"))
-  for host in ["evil.example", "127.0.0.1", "example.com.evil.example", "[::1]:80", "example.com@evil.example"]
+  assertEq(
+    ask("GET", "example.com", "//evil.example/x"),
+    (308, "https://example.com//evil.example/x"),
+  )
+  for host in [
+    "evil.example",
+    "127.0.0.1",
+    "example.com.evil.example",
+    "[::1]:80",
+    "example.com@evil.example",
+  ]
     assertEq(ask("GET", host, "/"), (421, ""))
   assertEq(ask("GET", "example.com", "/.well-known/acme-challenge/x"), (404, ""))
   assertEq(ask("GET", "evil.example", "/.well-known/acme-challenge/x"), (404, ""))

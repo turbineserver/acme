@@ -86,16 +86,23 @@ class AutoCertificates(
     val kinds: Vector[ChallengeKind] = [TlsAlpn01],
     fallback: Option[TlsSource] = None,
     onEvent: @sendable (CertificateEvent) -> unit = logEvent,
-    clientOf: @sendable (Authority, PrivateKey) -> AcmeClient = (authority, key) -> AcmeClient(authority, key),
+    clientOf: @sendable (
+      Authority,
+      PrivateKey,
+    ) -> AcmeClient = (authority, key) -> AcmeClient(authority, key),
     interval: Duration = minutes(1),
     firstRetry: Duration = minutes(5),
     longestRetry: Duration = hours(6),
     startDelay: Duration = seconds(10),
-    clock: @sendable () -> Instant = now
+    clock: @sendable () -> Instant = now,
 ): Service, TlsSource
   for limit in [interval, firstRetry, longestRetry, startDelay]
-    if limit <= Duration.Zero then fail(s"automatic certificates with a wait of $limit: it is more than zero")
-  if kinds.isEmpty then fail("automatic certificates that answer no kind of challenge: they answer at least one")
+    if limit <= Duration.Zero then fail(
+      s"automatic certificates with a wait of $limit: it is more than zero"
+    )
+  if kinds.isEmpty then fail(
+    "automatic certificates that answer no kind of challenge: they answer at least one"
+  )
 
   // The names, each once, in ASCII and lower case.
   val hosts: Vector[string] = hostsOf(names)
@@ -121,7 +128,7 @@ class AutoCertificates(
   // anything, so that a certificate that is there is presented whether or not the authority can be reached.
   // `Err` is a storage that does not open, or a second start.
   override start() -> Result[unit, string]
-    if !started.compareAndSet(false, true) then return Err("the certificates are started once")
+    if not started.compareAndSet(false, true) then return Err("the certificates are started once")
     storage.open()?
     for site in sites
       if refresh(site) then _ = isDue(site)
@@ -136,7 +143,7 @@ class AutoCertificates(
   // Stops keeping the certificates: an order under way is given up and what was shown for it withdrawn. The
   // certificates go on being presented.
   override stop() -> Result[unit, string]
-    if started.load() && !stopping.isClosed()
+    if started.load() and not stopping.isClosed()
       stopping.close()
       _ = stopped.receive()
     Ok(())
@@ -150,7 +157,7 @@ class AutoCertificates(
       table: RouteTable,
       host: string = "0.0.0.0",
       port: int = 443,
-      listen: ListenOptions = ServerListen
+      listen: ListenOptions = ServerListen,
   ) -> Result[TcpServer, IoError]
     val server = table.serve(host, port, tls = Some(self), listen = listen)?
     listening()
@@ -181,14 +188,18 @@ class AutoCertificates(
 
   // The challenge being shown for `site`, by this instance or another.
   private shownFor(site: Site) -> Option[Challenge] =
-    storage.read(keys.challenge(site.name)).ok.flatMap(text -> text).flatMap(text -> challengeIn(text, site.name))
+    storage.read(keys.challenge(site.name)).ok.flatMap(text -> text).flatMap(
+      text -> challengeIn(text, site.name)
+    )
 
   // The server that answers the `tls-alpn-01` challenge being shown for `site`.
   private challengeServer(site: Site) -> Option[TlsServer]
     val challenge = shownFor(site) match
       Some(c) if c.kind == TlsAlpn01 -> c
       _ -> return None
-    if site.answering.load() is Some((shown, server)) && shown == challenge.keyAuthorization then return Some(server)
+    if site.answering.load() is Some(
+      (shown, server)
+    ) and shown == challenge.keyAuthorization then return Some(server)
     // The key is for this certificate alone, so each instance has one of its own and none is kept.
     val key = generatePrivateKey(EcP256Key)
     val made = challenge.certificate(key).ok.flatMap(c -> TlsServer.of(c.toPem(), key.toPem()).ok)
@@ -206,7 +217,10 @@ class AutoCertificates(
 
   private challengePage(request: ServerRequest) -> Response =
     hostOf(request).flatMap(h -> siteOf(h)).flatMap(s -> shownFor(s)) match
-      Some(c) if c.kind == Http01 && c.path == request.path -> Response.text(200, c.keyAuthorization)
+      Some(c) if c.kind == Http01 and c.path == request.path -> Response.text(
+        200,
+        c.keyAuthorization,
+      )
       _ -> Response.text(404, "Not Found")
 
   // A handler that sends every request to the same name, path and query by https, with `308`, which keeps
@@ -219,7 +233,10 @@ class AutoCertificates(
     else Url.parse(target) match
       Ok(url) ->
         val query = url.query.map(q -> "?" + q).getOrElse("")
-        (url.host.map(h -> h.toLower.stripSuffix(".")), (if url.path.isEmpty then "/" else url.path) + query)
+        (
+          url.host.map(h -> h.toLower.stripSuffix(".")),
+          (if url.path.isEmpty then "/" else url.path) + query,
+        )
       Err(_) -> (None, "/")
     host.flatMap(h -> siteOf(h)) match
       Some(site) ->
@@ -235,7 +252,7 @@ class AutoCertificates(
       host: string = "0.0.0.0",
       port: int = 80,
       httpsPort: int = 443,
-      listen: ListenOptions = ServerListen
+      listen: ListenOptions = ServerListen,
   ) -> Resource[TcpServer]
     val handler = answering(redirecting(httpsPort))
     resource(
@@ -283,14 +300,14 @@ class AutoCertificates(
   private visit(site: Site)
     site.troubled.store(false)
     defer
-      if !site.troubled.load() then site.storageProblem.store(None)
-    if !refresh(site) || !(site.unsaved.load() || isDue(site)) then return
+      if not site.troubled.load() then site.storageProblem.store(None)
+    if not refresh(site) or not (site.unsaved.load() or isDue(site)) then return
     storage.lock(keys.certificate(site.name)) match
       Err(reason) -> storageFailed(site, reason)
       Ok(lock) ->
         defer _ = lock.close()
         // Whoever had the lock may have stored a certificate, or failed to get one.
-        if !refresh(site) then return
+        if not refresh(site) then return
         if site.unsaved.load() then save(site)
         elif isDue(site) then permits.withPermit(() -> attempt(site))
 
@@ -303,7 +320,7 @@ class AutoCertificates(
         false
       Ok(text) ->
         text match
-          Some(t) if !site.serving.load().exists(s -> s.text == t) -> takeUp(site, key, t)
+          Some(t) if not site.serving.load().exists(s -> s.text == t) -> takeUp(site, key, t)
           _ -> ()
         true
 
@@ -335,10 +352,10 @@ class AutoCertificates(
       Err(reason) ->
         storageFailed(site, reason)
         return false
-    if stored is Some(f) && site.failure.load().forall(known -> known.failedAt < f.failedAt) then
+    if stored is Some(f) and site.failure.load().forall(known -> known.failedAt < f.failedAt) then
       site.failure.store(Some(f))
     // One that failed in a time yet to come was written by a clock that was wrong.
-    site.failure.load().forall(f -> f.failedAt > at + ClockSkew || f.retryAt <= at)
+    site.failure.load().forall(f -> f.failedAt > at + ClockSkew or f.retryAt <= at)
 
   // Asks the authority for a certificate for `site`, whose lock the caller holds.
   private attempt(site: Site)
@@ -347,7 +364,12 @@ class AutoCertificates(
     // Written first, so that an attempt the program does not live to finish is one that failed, and a
     // program that ends again and again asks no more often than one that runs.
     val unfinished =
-      CertificateFailure("the attempt was not finished", attempts, began, after(began, backoff(attempts)))
+      CertificateFailure(
+        "the attempt was not finished",
+        attempts,
+        began,
+        after(began, backoff(attempts)),
+      )
     val key = keys.failure(site.name)
     storage.write(key, failureText(unfinished)) match
       Err(reason) -> return storageFailed(site, reason)
@@ -359,7 +381,12 @@ class AutoCertificates(
         save(site)
         onEvent(Obtained(site.name, made.leaf.notAfter))
         if clock() >= made.renewAt then
-          failed(site, attempts, "the certificate obtained is already near its end: the clock here may be wrong", None)
+          failed(
+            site,
+            attempts,
+            "the certificate obtained is already near its end: the clock here may be wrong",
+            None,
+          )
       Err(Declined(error)) -> failed(site, attempts, said(error), Some(error))
       Err(Unkept(reason)) ->
         storageFailed(site, reason)
@@ -373,7 +400,12 @@ class AutoCertificates(
       Some(Refused(_, Some(wait))) -> wait
       _ -> Duration.Zero
     val own = backoff(attempts)
-    val failure = CertificateFailure(reason, attempts, at, after(at, if asked > own then asked else own))
+    val failure = CertificateFailure(
+      reason,
+      attempts,
+      at,
+      after(at, if asked > own then asked else own),
+    )
     site.failure.store(Some(failure))
     storage.write(keys.failure(site.name), failureText(failure)) match
       Err(why) -> storageFailed(site, why)
@@ -405,7 +437,11 @@ class AutoCertificates(
         val (again, remade) = accountFor(Some(account.url))?
         again.obtain(remade, key, [site.name], shown).mapErr(e -> Declined(e))?
       Err(e) -> return Err(Declined(e))
-    servingIn(certificateText(chain, key), site.name, share()).mapErr(reason -> Declined(WrongCertificate(reason)))
+    servingIn(
+      certificateText(chain, key),
+      site.name,
+      share(),
+    ).mapErr(reason -> Declined(WrongCertificate(reason)))
 
   // The account in the storage, and a client for it; it is made where there is none, or where its URL is
   // `forgotten`.
@@ -428,25 +464,33 @@ class AutoCertificates(
         if stored.isEmpty then
           storage.write(keys.account, StoredAccount(key, None).toText()).mapErr(r -> Unkept(r))?
         val account = client.register(contacts, agreesToTerms).mapErr(e -> Declined(e))?
-        storage.write(keys.account, StoredAccount(key, Some(account.url)).toText()).mapErr(r -> Unkept(r))?
+        storage.write(
+          keys.account,
+          StoredAccount(key, Some(account.url)).toText(),
+        ).mapErr(r -> Unkept(r))?
         Ok((client, account))
 
   // How long to wait after attempt number `attempts` has failed.
   private backoff(attempts: int) -> Duration
     var wait = firstRetry
-    for _ in 1 ..< attempts
+    for _ in 1..<attempts
       if wait >= longestRetry then return spread(longestRetry)
       wait = wait.addOption(wait).getOrElse(longestRetry)
     spread(if wait > longestRetry then longestRetry else wait)
 
-  private after(at: Instant, wait: Duration) -> Instant = at.addOption(wait).getOrElse(at + longestRetry)
+  private after(
+      at: Instant,
+      wait: Duration,
+  ) -> Instant = at.addOption(wait).getOrElse(at + longestRetry)
 
   private storageFailed(site: Site, reason: string)
     site.troubled.store(true)
-    if site.storageProblem.swap(Some(reason)) != Some(reason) then onEvent(StorageFailed(site.name, reason))
+    if site.storageProblem.swap(Some(reason)) != Some(reason) then onEvent(
+      StorageFailed(site.name, reason)
+    )
 
   private damaged(site: Site, key: string, text: string, reason: string)
-    if !site.reported.load().contains((key, text))
+    if not site.reported.load().contains((key, text))
       site.reported.update(all -> all.filter(r -> r.0 != key) :+ (key, text))
       onEvent(Damaged(site.name, key, reason))
 
@@ -454,7 +498,7 @@ class AutoCertificates(
 private class StoredChallenges(
     storage: CertificateStorage,
     keys: StorageKeys,
-    val kinds: Vector[ChallengeKind]
+    val kinds: Vector[ChallengeKind],
 ): ChallengeResponder
   override present(challenge: Challenge) -> Result[unit, string] =
     storage.write(keys.challenge(challenge.name), challengeText(challenge))
@@ -483,7 +527,9 @@ private hostOf(request: ServerRequest) -> Option[string] = request.header("Host"
 // `names` as certificates write them, each once. What cannot be one traps.
 private hostsOf(names: Vector[string]) -> Vector[string]
   for name in names
-    if name.startsWith("*") then fail(s"an automatic certificate for `$name`: a wildcard needs a DNS-01 challenge")
+    if name.startsWith("*") then fail(
+      s"an automatic certificate for `$name`: a wildcard needs a DNS-01 challenge"
+    )
   if names.isEmpty then fail("automatic certificates for no names: they are for at least one")
   certificateRequest(generatePrivateKey(EcP256Key), names) match
     Ok(request) -> request.names.map(n -> n match

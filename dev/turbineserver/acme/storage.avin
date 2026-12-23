@@ -63,7 +63,9 @@ class DirectoryStorage(val root: string): CertificateStorage
     if open then said(fs.setPermissions(file, 0o600))?
     said(fs.writeTextAtomic(file, text, mode = 0o600))
 
-  override remove(key: string) -> Result[unit, string] = said(fs.removeIfExists(fileOf(key)?).map(_ -> ()))
+  override remove(key: string) -> Result[unit, string] = said(
+    fs.removeIfExists(fileOf(key)?).map(_ -> ())
+  )
 
   override lock(key: string) -> Result[Close, string]
     val file = fileOf(s"$LockPart/$key")? + ".lock"
@@ -72,7 +74,9 @@ class DirectoryStorage(val root: string): CertificateStorage
 
   // The file of `key`, which is under `root` whatever the key.
   private fileOf(key: string) -> Result[string, string] =
-    if isStorageKey(key) then Ok(s"$root/$key") else Err(s"`$key` is not a key of a certificate storage")
+    if isStorageKey(key) then Ok(s"$root/$key") else Err(
+      s"`$key` is not a key of a certificate storage"
+    )
 
   // Makes `root` and the directories `key` is in.
   private makeParents(key: string) -> Result[unit, IoError]
@@ -98,5 +102,5 @@ private said[T](result: Result[T, IoError]) -> Result[T, string] = result.mapErr
 
 // Whether `key` is one a storage is given.
 private isStorageKey(key: string) -> bool = key.split("/").forall(part ->
-  !part.isEmpty && !part.startsWith(".")
-    && part.forall(c -> 'a' <= c <= 'z' || '0' <= c <= '9' || c == '.' || c == '-' || c == '_'))
+  not part.isEmpty and not part.startsWith(".")
+    and part.forall(c -> 'a' <= c <= 'z' or '0' <= c <= '9' or c == '.' or c == '-' or c == '_'))

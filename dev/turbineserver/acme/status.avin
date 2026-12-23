@@ -20,12 +20,14 @@ data CertificateStatus(
     notAfter: Option[Instant],
     renewAt: Option[Instant],
     failure: Option[CertificateFailure],
-    storageProblem: Option[string]
+    storageProblem: Option[string],
 )
 
 impl CertificateStatus
   // Whether there is a certificate and `at` is within its dates.
-  isValid(at: Instant) -> bool = notBefore.exists(from -> from <= at) && notAfter.exists(until -> at <= until)
+  isValid(at: Instant) -> bool = notBefore.exists(from -> from <= at) and notAfter.exists(
+    until -> at <= until
+  )
 
 // Something that happened to the certificate of one name. An event holds no private key, and shows as a
 // sentence.

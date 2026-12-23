@@ -13,7 +13,8 @@ import avin.threads.{Atomic, sleep, spawn}
 import avin.time.{Duration, days, hours, millis, minutes, monotonic, seconds}
 
 import dev.turbineserver.acme.{
-  AutoCertificates, Authority, CertificateStorage, DirectoryStorage, Http01, Obtained, PickedUp, TlsAlpn01
+  AutoCertificates, Authority, CertificateStorage, DirectoryStorage, Http01, Obtained, PickedUp,
+  TlsAlpn01
 }
 
 import dev.turbineserver.turbine.lifecycle
@@ -22,7 +23,9 @@ import dev.turbineserver.turbine.lifecycle
 private serialAt(port: int, name: string = "localhost") -> string =
   presentedAt(port, name).map(p -> p.certificate.serialNumber.toString()).ok.get
 
-@test("a server gets its first certificate once it listens, by a challenge answered in its own handshakes")
+@test(
+  "a server gets its first certificate once it listens, by a challenge answered in its own handshakes"
+)
 firstCertificate()
   val w = World()
   defer w.stop()
@@ -39,18 +42,26 @@ firstCertificate()
   val port = listening.load().get.port()
   assertEq(
     presentedAt(port, "localhost").map(p -> (p.certificate.dnsNames, p.protocol)),
-    Ok((["localhost"], Some("http/1.1")))
+    Ok((["localhost"], Some("http/1.1"))),
   )
-  assertEq(presentedAt(port, "WWW.localhost").map(p -> p.certificate.dnsNames), Ok(["www.localhost"]))
+  assertEq(
+    presentedAt(port, "WWW.localhost").map(p -> p.certificate.dnsNames),
+    Ok(["www.localhost"]),
+  )
   assertEq(w.orders(), 2)
   assertEq(w.authority.members().length, 1)
-  assertEq(w.authority.members()(0).contact.map(c -> c.render), Some("[\"mailto:admin@example.com\"]"))
+  assertEq(
+    w.authority.members()(0).contact.map(c -> c.render),
+    Some("[\"mailto:admin@example.com\"]"),
+  )
   life.requestStop()
   assert(ran.join().ok.get.stopFailures.isEmpty)
-  assert(!w.has("/challenges/"))
-  assert(!w.has("/failures/"))
+  assert(not w.has("/challenges/"))
+  assert(not w.has("/failures/"))
 
-@test("HTTP-01 challenges are answered on port 80 while they are shown, and a page that is none is not found")
+@test(
+  "HTTP-01 challenges are answered on port 80 while they are shown, and a page that is none is not found"
+)
 pagesOnPort80()
   val w = World()
   defer w.stop()
@@ -66,7 +77,9 @@ pagesOnPort80()
     assertEq(http.send(Request("GET", url + path, [("Host", "localhost")])).ok.get.status, 404)
   pages.stop().ok.get
 
-@test("a program started again presents the certificate it has, without asking the authority anything")
+@test(
+  "a program started again presents the certificate it has, without asking the authority anything"
+)
 restarted()
   val w = World()
   defer w.stop()
@@ -108,7 +121,7 @@ twoInstances()
 together()
   val w = World()
   defer w.stop()
-  val all = (0 ..< 4).map(_ -> w.certificates()).toVector
+  val all = (0..<4).map(_ -> w.certificates()).toVector
   val servers = all.map(c -> w.serve(c))
   for c in all do c.start().ok.get
   eventually(() -> all.forall(c -> c.allValid()))
@@ -125,7 +138,9 @@ private storeOwn(w: World) -> string
   fs.writeText(w.file("/certificates/"), pem + key.toPem()).ok.get
   pem
 
-@test("a certificate with a third of its life left is renewed, and a connection made before goes on")
+@test(
+  "a certificate with a third of its life left is renewed, and a connection made before goes on"
+)
 renewed()
   val w = World()
   defer w.stop()
@@ -135,7 +150,11 @@ renewed()
   val pem = storeOwn(w)
   certificates.check()
   assert(w.events().last is PickedUp(_, _))
-  val old = TlsStream.connect("localhost", server.port(), TlsClient().trust(pem).offer(["http/1.1"])).ok.get
+  val old = TlsStream.connect(
+    "localhost",
+    server.port(),
+    TlsClient().trust(pem).offer(["http/1.1"]),
+  ).ok.get
   old.setTimeout(seconds(10)).ok.get
   val before = serialAt(server.port())
   w.pass(55.days)
@@ -198,7 +217,7 @@ stoppedMidway()
   val from = monotonic()
   certificates.stop().ok.get
   assert(monotonic() - from < seconds(5))
-  assert(!w.has("/challenges/"))
+  assert(not w.has("/challenges/"))
   val lock = fs.tryLock(w.file(".pem.lock")).ok.get
   assert(lock.isDefined)
   _ = lock.get.close()
@@ -206,7 +225,10 @@ stoppedMidway()
   val next = w.certificates()
   next.check()
   assertEq(w.orders(), 1)
-  assertEq(next.status()(0).failure.map(f -> (f.reason, f.attempts)), Some(("the attempt was not finished", 1)))
+  assertEq(
+    next.status()(0).failure.map(f -> (f.reason, f.attempts)),
+    Some(("the attempt was not finished", 1)),
+  )
 
 @test("a stop while a response is awaited does not wait for it")
 stoppedWaiting()
@@ -245,7 +267,10 @@ otherNames()
   assertEq(presentedAt(server.port(), "localhost").err, Some("alert 112"))
   certificates.check()
   assert(presentedAt(server.port(), "localhost").isOk)
-  for name in ["other.example", ""] do assertEq(presentedAt(server.port(), name).err, Some("alert 112"))
+  for name in ["other.example", ""] do assertEq(
+    presentedAt(server.port(), name).err,
+    Some("alert 112"),
+  )
   for name in ["localhost", "other.example"]
     assertEq(presentedAt(server.port(), name, ["acme-tls/1"]).err, Some("alert 112"))
 
@@ -257,14 +282,20 @@ otherNames()
     DirectoryStorage(w.dir),
     agreesToTerms = true,
     authority = Authority(w.authority.directory),
-    fallback = Some(usual)
+    fallback = Some(usual),
   )
   backed.check()
   val second = w.serve(backed)
   defer second.shutdown()
-  assertEq(presentedAt(second.port(), "localhost").map(p -> p.certificate.dnsNames), Ok(["localhost"]))
+  assertEq(
+    presentedAt(second.port(), "localhost").map(p -> p.certificate.dnsNames),
+    Ok(["localhost"]),
+  )
   for name in ["other.example", ""]
-    assertEq(presentedAt(second.port(), name).map(p -> p.certificate.dnsNames), Ok(["usual.example"]))
+    assertEq(
+      presentedAt(second.port(), name).map(p -> p.certificate.dnsNames),
+      Ok(["usual.example"]),
+    )
 
 @test("two authorities on one storage share no account and no certificate")
 apart()
@@ -290,5 +321,5 @@ hostNames()
   defer w.stop()
   assertEq(
     w.certificates(["Bücher.example", "EXAMPLE.com", "example.com"]).hosts,
-    ["xn--bcher-kva.example", "example.com"]
+    ["xn--bcher-kva.example", "example.com"],
   )

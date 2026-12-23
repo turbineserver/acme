@@ -8,8 +8,8 @@ import avin.net.http.{Handler, Response}
 import avin.threads.Mutex
 
 import dev.turbineserver.acme.{
-  AcmeClient, AcmeError, Authority, CertificateChain, Challenge, ChallengeKind, ChallengeResponder, Http01,
-  LetsEncryptStaging
+  AcmeClient, AcmeError, Authority, CertificateChain, Challenge, ChallengeKind, ChallengeResponder,
+  Http01, LetsEncryptStaging
 }
 
 // Shows HTTP-01 challenges: each one's page, by its path.
@@ -32,7 +32,11 @@ class Pages(): ChallengeResponder
       Some((_, text)) -> Response.text(200, text)
       None -> Response.text(404, "Not Found")
 
-certificateFor(client: AcmeClient, key: PrivateKey, pages: Pages) -> Result[CertificateChain, AcmeError]
+certificateFor(
+    client: AcmeClient,
+    key: PrivateKey,
+    pages: Pages,
+) -> Result[CertificateChain, AcmeError]
   val account = client.register(["mailto:admin@example.com"], agreesToTerms = true)?
   client.obtain(account, key, ["example.com", "www.example.com"], pages)
 
@@ -45,7 +49,9 @@ readmeMain()
     Ok(chain) -> println(s"a certificate until ${chain.notAfter}:\n${chain.toPem()}")
     Err(e) -> eprintln(e.toString())
 
-@test("the README's responder shows a page while its challenge is presented, and obtains a certificate")
+@test(
+  "the README's responder shows a page while its challenge is presented, and obtains a certificate"
+)
 readmeServed()
   val pages = Pages()
   val server = http.serve("127.0.0.1", 0, pages.handler()).ok.get

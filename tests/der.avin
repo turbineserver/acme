@@ -21,10 +21,12 @@ elements(bytes: Vector[byte]) -> Vector[Element]
     val first = int(bytes(at + 1))
     val more = if first < 128 then 0 else first - 128
     var length = if first < 128 then first else 0
-    for i in 0 ..< more do length = length * 256 + int(bytes(at + 2 + i))
+    for i in 0..<more do length = length * 256 + int(bytes(at + 2 + i))
     val start = at + 2 + more
     if start + length > bytes.length then fail("a DER element runs past its end")
-    found.addOne(Element(int(bytes(at)), bytes.slice(start, start + length), bytes.slice(at, start + length)))
+    found.addOne(
+      Element(int(bytes(at)), bytes.slice(start, start + length), bytes.slice(at, start + length))
+    )
     at = start + length
   found.toVector
 
@@ -33,7 +35,7 @@ wrap(tag: int, contents: Vector[byte]) -> Vector[byte]
   val n = contents.length
   val length = if n < 128 then Vector(byte(n))
   elif n < 256 then Vector(byte(0x81), byte(n))
-  else Vector(byte(0x82), byte(n / 256), byte(n % 256))
+  else Vector(byte(0x82), byte(n / 256), byte(n rem 256))
   Vector(byte(tag)) ++ length ++ contents
 
 // What a certificate signing request asks: its DNS names, and the public key it is signed with.
@@ -42,20 +44,24 @@ data Asked(names: Vector[string], key: PublicKey)
 // The request `der`, or what is wrong with it: its signature must be its own key's.
 readRequest(der: Vector[byte]) -> Result[Asked, string]
   val outer = elements(der)
-  if outer.length != 1 || outer(0).parts.length != 3 then return Err("not a signing request")
+  if outer.length != 1 or outer(0).parts.length != 3 then return Err("not a signing request")
   val body = outer(0).parts(0)
   val signature = outer(0).parts(2).contents.drop(1)
   val key = publicKeyFromDer(body.parts(2).whole).mapErr(e -> e.message)?
   if key.verify(
     EcdsaP256Sha256,
     body.whole,
-    signature
+    signature,
   ) != Ok(true) then return Err("the request is not signed by its key")
   // The one attribute's set holds the extensions, of which the one is the subject alternative name.
   val extension = body.parts(3).parts(0).parts(1).parts(0).parts(0).parts
-  if extension(0).contents != [byte(0x55), byte(0x1d), byte(0x11)] then return Err("no subject alternative name")
+  if extension(0).contents != [
+    byte(0x55),
+    byte(0x1d),
+    byte(0x11),
+  ] then return Err("no subject alternative name")
   val names = elements(extension.last.contents)(0).parts
-  if !names.forall(n -> n.tag == 0x82) then return Err("a name that is no DNS name")
+  if not names.forall(n -> n.tag == 0x82) then return Err("a name that is no DNS name")
   Ok(Asked(names.map(n -> string.fromUtf8Lossy(n.contents.toArray())), key))
 
 // A certificate for `names` and `key` that `authority` signs, valid for `validFor` from `notBefore`: one it signs for itself, with the other
@@ -65,9 +71,11 @@ certify(
     names: Vector[string],
     key: PublicKey,
     validFor: Duration,
-    notBefore: Instant
+    notBefore: Instant,
 ) -> Certificate
   val own = elements(selfSigned(authority, names, validFor, notBefore).ok.get.toDer())(0).parts
   val body = wrap(0x30, own(0).parts.map(e -> e.whole).updated(6, key.toDer()).flatMap(b -> b))
   val signature = authority.sign(EcdsaP256Sha256, body).ok.get
-  certificateFromDer(wrap(0x30, body ++ own(1).whole ++ wrap(0x03, Vector(byte(0)) ++ signature))).ok.get
+  certificateFromDer(
+    wrap(0x30, body ++ own(1).whole ++ wrap(0x03, Vector(byte(0)) ++ signature))
+  ).ok.get

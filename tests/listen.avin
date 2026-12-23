@@ -11,7 +11,9 @@ private val Shared: ListenOptions = ListenOptions(reusePort = true)
 
 private redirectStatus(port: int) -> int =
   val url = s"http://127.0.0.1:$port/page"
-  Client(maxRedirects = 0, keepAlive = false).send(Request("GET", url, [("Host", "localhost")])).ok.get.status
+  Client(maxRedirects = 0, keepAlive = false).send(
+    Request("GET", url, [("Host", "localhost")])
+  ).ok.get.status
 
 @test("two port 80 servers share a port with reusePort, and both answer")
 redirectsShare()

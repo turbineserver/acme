@@ -26,14 +26,16 @@ private class StorageKeys(authority: Authority): Sendable
 // `url` as part of a key: what can be read of it, and enough of its digest to tell it from every other.
 private partOf(url: string) -> string
   val plain = url.stripPrefix("https://").stripPrefix("http://").toLower.map(c ->
-    if 'a' <= c <= 'z' || '0' <= c <= '9' || c == '.' || c == '-' then c else '-')
+    if 'a' <= c <= 'z' or '0' <= c <= '9' or c == '.' or c == '-' then c else '-')
   val short = if plain.byteLength > 80 then plain.slice(0, 80) else plain
   s"authority-$short-${toHex(sha256(url)).slice(0, 12)}"
 
 // The DNS name `name` as part of a key. A name is safe as it is, its labels of letters, digits and hyphens;
 // one too long to be a file's name with what is added to it goes by its digest, which is no DNS name, having
 // a label over 63 characters.
-private nameOf(name: string) -> string = if name.byteLength <= 180 then name else toHex(sha256(name))
+private nameOf(
+    name: string
+) -> string = if name.byteLength <= 180 then name else toHex(sha256(name))
 
 // -- the account ------------------------------------------------------------------------------------------
 
@@ -54,10 +56,18 @@ private accountIn(text: string) -> Result[StoredAccount, string]
 // -- a certificate ----------------------------------------------------------------------------------------
 
 // A certificate being presented: its own dates, when another is asked for, and the text it is kept as.
-private class Serving(val leaf: Certificate, val server: TlsServer, val renewAt: Instant, val text: string): Sendable
+private class Serving(
+    val leaf: Certificate,
+    val server: TlsServer,
+    val renewAt: Instant,
+    val text: string,
+): Sendable
 
 // The text a chain and its key are kept as, the one file so that they are never of two certificates.
-private certificateText(chain: CertificateChain, key: PrivateKey) -> string = chain.toPem() + key.toPem()
+private certificateText(
+    chain: CertificateChain,
+    key: PrivateKey,
+) -> string = chain.toPem() + key.toPem()
 
 // The certificate `text` keeps for `name`, to be renewed once `share` of its lifetime is left. The reason it is
 // none quotes nothing of it.
@@ -65,7 +75,9 @@ private servingIn(text: string, name: string, share: real) -> Result[Serving, st
   val chain = certificatesFromPem(text).mapErr(e -> e.message)?
   val key = privateKeyFromPem(text).mapErr(_ -> "it has no readable private key")?
   val leaf = chain(0)
-  if !leaf.dnsNames.exists(n -> n.toLower == name) then return Err("its certificate is not for the name")
+  if not leaf.dnsNames.exists(n -> n.toLower == name) then return Err(
+    "its certificate is not for the name"
+  )
   val server = TlsServer.of(CertificateChain(chain).toPem(), key.toPem()).mapErr(_ ->
     "its private key is not its certificate's")?
   val left = Duration((real(leaf.notAfter.epochMicros - leaf.notBefore.epochMicros) * share).toLong)
@@ -77,23 +89,37 @@ private data FailureRecord(
     reason: string,
     attempts: int,
     failedAt: long,
-    retryAt: long
+    retryAt: long,
 ) derives JsonEncoder, JsonDecoder
 
 private failureText(f: CertificateFailure) -> string =
   json.encode(FailureRecord(f.reason, f.attempts, f.failedAt.epochMicros, f.retryAt.epochMicros))
 
-private failureIn(text: string) -> Result[CertificateFailure, string] = json.decode[FailureRecord](text) match
+private failureIn(text: string) -> Result[
+  CertificateFailure,
+  string,
+] = json.decode[FailureRecord](text) match
   Ok(r) if r.attempts > 0 ->
     Ok(CertificateFailure(r.reason, r.attempts, epochMicros(r.failedAt), epochMicros(r.retryAt)))
   _ -> Err("it is not the record of a failure")
 
 // -- a challenge ------------------------------------------------------------------------------------------
 
-private data ChallengeRecord(kind: string, token: string, keyAuthorization: string) derives JsonEncoder, JsonDecoder
+private data ChallengeRecord(
+    kind: string,
+    token: string,
+    keyAuthorization: string,
+) derives JsonEncoder, JsonDecoder
 
-private challengeText(c: Challenge) -> string = json.encode(ChallengeRecord(c.kind.name, c.token, c.keyAuthorization))
+private challengeText(c: Challenge) -> string = json.encode(
+  ChallengeRecord(c.kind.name, c.token, c.keyAuthorization)
+)
 
-private challengeIn(text: string, name: string) -> Option[Challenge] = json.decode[ChallengeRecord](text) match
-  Ok(r) -> [Http01, TlsAlpn01].find(k -> k.name == r.kind).map(k -> Challenge(k, name, r.token, r.keyAuthorization))
+private challengeIn(
+    text: string,
+    name: string,
+) -> Option[Challenge] = json.decode[ChallengeRecord](text) match
+  Ok(r) -> [Http01, TlsAlpn01].find(k -> k.name == r.kind).map(
+    k -> Challenge(k, name, r.token, r.keyAuthorization)
+  )
   Err(_) -> None

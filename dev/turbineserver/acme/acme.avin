@@ -15,7 +15,7 @@ import avin.crypto.x509.{
   NoNames as NoSubjectNames,
   SigningFailure,
   certificateRequest,
-  certificatesFromPem
+  certificatesFromPem,
 }
 
 import avin.encoding.toBase64Url
@@ -71,11 +71,13 @@ class AcmeClient(
     val timeLimit: Duration = minutes(5),
     val requestTimeout: Duration = seconds(30),
     val pollInterval: Duration = seconds(2),
-    val maxResponseBytes: long = 1048576
+    val maxResponseBytes: long = 1048576,
 ): Sendable
   for limit in [timeLimit, requestTimeout, pollInterval]
     if limit <= Duration.Zero then fail(s"an ACME client's limit of $limit: it is more than zero")
-  if maxResponseBytes < 1 then fail(s"an ACME client's response limit of $maxResponseBytes bytes: it is at least one")
+  if maxResponseBytes < 1 then fail(
+    s"an ACME client's response limit of $maxResponseBytes bytes: it is at least one"
+  )
 
   // The URL of the authority's terms of service, `None` where it has none.
   termsOfService() -> Result[Option[string], AcmeError] = conversing(s -> termsOf(s))
@@ -89,10 +91,14 @@ class AcmeClient(
   // unchanged.
   register(contacts: Vector[string], agreesToTerms: bool) -> Result[Account, AcmeError] = conversing(s ->
     val terms = termsOf(s)?
-    if terms is Some(url) && !agreesToTerms then return Err(TermsNotAgreed(url))
+    if terms is Some(url) and not agreesToTerms then return Err(TermsNotAgreed(url))
     s.begin("registering the account")
-    val agreed = if agreesToTerms then [("termsOfServiceAgreed", Bool(true))] else Vector.empty[(string, Json)]()
-    val contact = if contacts.isEmpty then Vector.empty[(string, Json)]() else [("contact", strings(contacts))]
+    val agreed = if agreesToTerms then [
+      ("termsOfServiceAgreed", Bool(true)),
+    ] else Vector.empty[(string, Json)]()
+    val contact = if contacts.isEmpty then Vector.empty[(string, Json)]() else [
+      ("contact", strings(contacts)),
+    ]
     askAccount(s, Json.obj((agreed ++ contact)*)))
 
   // The account the authority already has for the client's key, `None` where it has none. No account is
@@ -120,7 +126,7 @@ class AcmeClient(
       account: Account,
       certificateKey: PrivateKey,
       names: Vector[string],
-      responder: ChallengeResponder
+      responder: ChallengeResponder,
   ) -> Result[CertificateChain, AcmeError]
     for name in names
       if name.startsWith("*") then return Err(WildcardName(name))
@@ -133,7 +139,9 @@ class AcmeClient(
   // What `body` makes of a new conversation, which is closed after it.
   private conversing[T](body: (Session) -> Result[T, AcmeError]) -> Result[T, AcmeError]
     if accountKey.kind != EcP256Key then
-      return Err(UnusableKey(s"the account's key is a ${accountKey.kind} key, and must be a P-256 one"))
+      return Err(
+        UnusableKey(s"the account's key is a ${accountKey.kind} key, and must be a P-256 one")
+      )
     val session = Session(self)
     defer session.close()
     body(session)
@@ -153,12 +161,18 @@ private askAccount(s: Session, payload: Json) -> Result[Account, AcmeError]
   Ok(Account(at, doc.contact.getOrElse(Vector.empty[string]())))
 
 // The URL of what a response from `url` says was made.
-private locationOf(url: string, response: Response) -> Result[string, AcmeError] = response.header("Location") match
+private locationOf(
+    url: string,
+    response: Response,
+) -> Result[string, AcmeError] = response.header("Location") match
   Some(at) -> Ok(at)
   None -> Err(BadReply(url, "it has no Location"))
 
 // The request for a certificate of `key` for `names`.
-private requestFor(key: PrivateKey, names: Vector[string]) -> Result[CertificateRequest, AcmeError] =
+private requestFor(
+    key: PrivateKey,
+    names: Vector[string],
+) -> Result[CertificateRequest, AcmeError] =
   certificateRequest(key, names).mapErr(e -> e match
     InvalidName(name, reason) -> UnusableName(name, reason)
     NoSubjectNames -> NoNames
@@ -182,11 +196,13 @@ private issue(
     request: CertificateRequest,
     wanted: Vector[string],
     key: PrivateKey,
-    responder: ChallengeResponder
+    responder: ChallengeResponder,
 ) -> Result[CertificateChain, AcmeError]
   val newOrder = s.directory()?.newOrder
   s.begin("making the order")
-  val identifiers = Arr(wanted.map(n -> Json.obj(("type", Json.str("dns")), ("value", Json.str(n)))))
+  val identifiers = Arr(
+    wanted.map(n -> Json.obj(("type", Json.str("dns")), ("value", Json.str(n))))
+  )
   val made = s.post(newOrder, Json.obj(("identifiers", identifiers)).render, Some(account))?
   val at = locationOf(newOrder, made)?
   var order = decoded[OrderDoc](newOrder, made)?
@@ -199,10 +215,10 @@ private issue(
     val csr = Json.obj(("csr", Json.str(toBase64Url(request.toDer()))))
     val response = s.post(order.finalize, csr.render, Some(account))?
     order = decoded[OrderDoc](order.finalize, response)?
-    if !isFinished(order)
+    if not isFinished(order)
       s.pause(response)?
       order = s.poll[OrderDoc](at, account, isFinished)?
-  elif !isFinished(order) then order = s.poll[OrderDoc](at, account, isFinished)?
+  elif not isFinished(order) then order = s.poll[OrderDoc](at, account, isFinished)?
   if order.status == "invalid" then return Err(OrderFailed(order.error match
     Some(doc) -> problemOf(doc)
     None -> Problem("about:blank", "the order is invalid")))
@@ -215,15 +231,19 @@ private issue(
   checkLeaf(certificates(0), wanted, key)?
   Ok(CertificateChain(certificates))
 
-private isFinished(order: OrderDoc) -> bool = order.status == "valid" || order.status == "invalid"
+private isFinished(order: OrderDoc) -> bool = order.status == "valid" or order.status == "invalid"
 
 // Checks that `leaf` is for `key` and for every name of `wanted`.
-private checkLeaf(leaf: Certificate, wanted: Vector[string], key: PrivateKey) -> Result[unit, AcmeError]
+private checkLeaf(
+    leaf: Certificate,
+    wanted: Vector[string],
+    key: PrivateKey,
+) -> Result[unit, AcmeError]
   leaf.publicKey match
     Ok(public) if public.toDer() == key.publicKey.toDer() -> ()
     _ -> return Err(WrongCertificate("it is for another key"))
   val has = leaf.dnsNames.map(n -> n.toLower)
-  wanted.find(n -> !has.contains(n)) match
+  wanted.find(n -> not has.contains(n)) match
     Some(missing) -> Err(WrongCertificate(s"it is not for $missing"))
     None -> Ok(())
 
@@ -239,7 +259,7 @@ private authorize(
     account: string,
     urls: Vector[string],
     wanted: Vector[string],
-    responder: ChallengeResponder
+    responder: ChallengeResponder,
 ) -> Result[unit, AcmeError]
   s.begin("presenting the challenges")
   val presented = Buffer[Challenge]()
@@ -250,7 +270,7 @@ private authorize(
   for url in urls
     val doc = decoded[AuthorizationDoc](url, s.read(url, account)?)?
     val name = doc.identifier.value.toLower
-    if doc.identifier.kind != "dns" || !wanted.contains(name) then
+    if doc.identifier.kind != "dns" or not wanted.contains(name) then
       return Err(BadReply(url, s"it authorizes `$name`, which was not asked for"))
     doc.status match
       "valid" -> ()
@@ -280,12 +300,14 @@ private chosen(
     url: string,
     name: string,
     offered: Vector[ChallengeDoc],
-    kinds: Vector[ChallengeKind]
+    kinds: Vector[ChallengeKind],
 ) -> Result[(string, Challenge), AcmeError]
   for kind in kinds
     if offered.find(c -> c.kind == kind.name) is Some(doc)
       val token = doc.token.getOrElse("")
-      if !isBase64Url(token) then return Err(BadReply(url, s"the ${kind.name} challenge has no usable token"))
+      if not isBase64Url(token) then return Err(
+        BadReply(url, s"the ${kind.name} challenge has no usable token")
+      )
       return Ok((doc.url, Challenge(kind, name, token, s.keyAuthorization(token))))
   Err(NoUsableChallenge(name, offered.map(c -> c.kind)))
 

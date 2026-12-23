@@ -24,16 +24,20 @@ private rfcJwk() -> Json =
 
 // The private key, put into PKCS#8 by hand.
 private rfcKey() -> PrivateKey
-  val head = fromHex("308187020100301306072a8648ce3d020106082a8648ce3d030107046d306b0201010420").ok.get
-  val point = fromHex("a14403420004").ok.get ++ fromBase64Url(RfcX).ok.get ++ fromBase64Url(RfcY).ok.get
+  val head = fromHex(
+    "308187020100301306072a8648ce3d020106082a8648ce3d030107046d306b0201010420"
+  ).ok.get
+  val point = fromHex(
+    "a14403420004"
+  ).ok.get ++ fromBase64Url(RfcX).ok.get ++ fromBase64Url(RfcY).ok.get
   privateKeyFromDer(head ++ fromBase64Url(RfcD).ok.get ++ point).ok.get
 
 @test("the authority's check of a signature takes RFC 7515's ES256 example, and not one changed")
 rfcSignature()
   val key = keyOf(rfcJwk()).ok.get
   assert(es256Holds(key, RfcProtected, RfcPayload, RfcSignature))
-  assert(!es256Holds(key, RfcProtected, RfcPayload + "A", RfcSignature))
-  assert(!es256Holds(key, RfcProtected, RfcPayload, "E" + RfcSignature.drop(1)))
+  assert(not es256Holds(key, RfcProtected, RfcPayload + "A", RfcSignature))
+  assert(not es256Holds(key, RfcProtected, RfcPayload, "E" + RfcSignature.drop(1)))
 
 @test("the authority's thumbprint is RFC 7638's for its example key")
 rfcThumbprint()
@@ -44,24 +48,34 @@ rfcThumbprint()
     ("n", Str(modulus)),
     ("e", Str("AQAB")),
     ("alg", Str("RS256")),
-    ("kid", Str("2011-04-29"))
+    ("kid", Str("2011-04-29")),
   )
   assertEq(thumbprintOf(jwk), "NzbLsXh8uDCcd-6MNwXF4W_7noWXFZAfHkxZsRGC9Xs")
 
-@test("RFC 7515's key given to the client is the `jwk` of its new account, and then its `kid` alone")
+@test(
+  "RFC 7515's key given to the client is the `jwk` of its new account, and then its `kid` alone"
+)
 rfcKeyInHeaders()
   val b = Bench(accountKey = rfcKey())
   defer b.stop()
   assert(b.obtain(["www.example.com"]).isOk)
   val headers = b.authority.headers()
-  assertEq(headers(0)("jwk"), json.parse(s"{\"crv\":\"P-256\",\"kty\":\"EC\",\"x\":\"$RfcX\",\"y\":\"$RfcY\"}").ok.get)
-  assert(!headers(0).has("kid"))
+  assertEq(
+    headers(0)("jwk"),
+    json.parse(s"{\"crv\":\"P-256\",\"kty\":\"EC\",\"x\":\"$RfcX\",\"y\":\"$RfcY\"}").ok.get,
+  )
+  assert(not headers(0).has("kid"))
   for header in headers.drop(1)
-    assert(!header.has("jwk"))
+    assert(not header.has("jwk"))
     assertEq(header("kid"), Str(b.authority.url + "/account/0"))
 
 @test("the page of an HTTP-01 challenge is where RFC 8555's example asks for it")
 rfcPath()
   val token = "LoqXcYV8q5ONbJQxbmR7SCTNo3tiAXDfowyjxAjEuX0"
-  val c = Challenge(Http01, "example.org", token, token + ".9jg46WB3rR_AHD-EBXdN7cBkH1WOu0tA3M9fm21mqTI")
+  val c = Challenge(
+    Http01,
+    "example.org",
+    token,
+    token + ".9jg46WB3rR_AHD-EBXdN7cBkH1WOu0tA3M9fm21mqTI",
+  )
   assertEq(c.path, "/.well-known/acme-challenge/LoqXcYV8q5ONbJQxbmR7SCTNo3tiAXDfowyjxAjEuX0")

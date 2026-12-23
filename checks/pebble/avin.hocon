@@ -1,6 +1,6 @@
-package { name = "pebble-check", version = "0.0.0", avin = "0.0.65", description = "Automatic certificates checked end to end against Pebble, Let's Encrypt's test authority" }
+package { name = "pebble-check", version = "0.0.0", avin = "0.0.81", description = "Automatic certificates checked end to end against Pebble, Let's Encrypt's test authority" }
 
 dependencies {
   acme { path = "../.." }
-  turbine { git = "github.com/turbineserver/turbine", version = "0.0.16" }
+  turbine { git = "github.com/turbineserver/turbine", version = "0.0.19" }
 }

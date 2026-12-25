@@ -58,12 +58,8 @@ private class Seen: Sendable
 private apiCertificates(dir: string) -> Result[unit, string]
   val rootKey = generatePrivateKey(EcP256Key)
   val apiKey = generatePrivateKey(EcP256Key)
-  val root = selfSigned(
-    rootKey,
-    ["acme-pebble-check-api-root"],
-    validFor = 48.hours,
-    isCa = true,
-  ).mapErr(e -> e.message)?
+  val root = selfSigned(rootKey, ["acme-pebble-check-api-root"], validFor = 48.hours, isCa = true)
+    .mapErr(e -> e.message)?
   val api = issued(apiKey.publicKey, ["127.0.0.1", "localhost"], root, rootKey, validFor = 48.hours)
     .mapErr(e -> e.message)?
   fs.writeText(s"$dir/api-root.pem", root.toPem()).mapErr(e -> e.message)?
@@ -78,7 +74,9 @@ main(args: Vector[string]) -> int
         eprintln(s"FAIL api-certs: $reason")
         1
   if args.length != 5
-    eprintln("usage: check obtain|renew <directory URL> <API root PEM> <issuing root PEM> <storage dir>")
+    eprintln(
+      "usage: check obtain|renew <directory URL> <API root PEM> <issuing root PEM> <storage dir>"
+    )
     return 2
   val roots =
     fs.readText(args(2)).flatMap(api -> fs.readText(args(3)).map(issuing -> (api, issuing)))
@@ -144,17 +142,17 @@ private obtain(setup: Setup) -> Result[unit, string]
   println(s"2. http-01: a certificate for $HttpName, the challenge answered by `answering(redirecting)` on port $HttpPort")
   val byHttp = certificates(setup, seen, [HttpName], [Http01])
   byHttp.start()?
-  val port80 = http.serve(
-    "127.0.0.1",
-    HttpPort,
-    byHttp.answering(byHttp.redirecting(TlsPort)),
-  ).mapErr(e -> e.message)?
+  val port80 = http
+    .serve("127.0.0.1", HttpPort, byHttp.answering(byHttp.redirecting(TlsPort)))
+    .mapErr(e -> e.message)?
   // Nothing listens on the TLS port while it is asked for, so only `http-01` can be what was validated.
   byHttp.listening()
   waitFor(s"a certificate for $HttpName", seconds(60), () -> seen.obtained(HttpName) == 1)?
   // The name resolves only for Pebble, so the request goes to the loopback with the name as its `Host`.
   val plain = TcpStream.connect("127.0.0.1", HttpPort, seconds(10)).mapErr(e -> e.message)?
-  plain.writeText(s"GET /shop?q=1 HTTP/1.1\r\nHost: $HttpName\r\nConnection: close\r\n\r\n").mapErr(e -> e.message)?
+  plain
+    .writeText(s"GET /shop?q=1 HTTP/1.1\r\nHost: $HttpName\r\nConnection: close\r\n\r\n")
+    .mapErr(e -> e.message)?
   val answer = string.fromUtf8Lossy(plain.readAll().mapErr(e -> e.message)?)
   _ = plain.close()
   expect(
@@ -203,7 +201,9 @@ private renew(setup: Setup) -> Result[unit, string]
   val first = stored(setup, AlpnName)?
   val status = alpn.status()(0)
   val lifetime = first.notAfter - first.notBefore
-  println(s"   first: serial ${first.serialNumber}, lifetime $lifetime, renewed at ${status.renewAt.get}")
+  println(
+    s"   first: serial ${first.serialNumber}, lifetime $lifetime, renewed at ${status.renewAt.get}"
+  )
   presented(setup, AlpnName)?
   waitFor(s"the renewal of $AlpnName", lifetime + seconds(30), () -> seen.obtained(AlpnName) == 2)?
   val second = stored(setup, AlpnName)?

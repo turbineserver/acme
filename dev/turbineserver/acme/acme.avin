@@ -138,7 +138,9 @@ class AcmeClient(
   // What `body` makes of a new conversation, which is closed after it.
   private conversing[T](body: (Session) -> Result[T, AcmeError]) -> Result[T, AcmeError]
     if accountKey.kind != EcP256Key then
-      return Err(UnusableKey(s"the account's key is a ${accountKey.kind} key, and must be a P-256 one"))
+      return Err(
+        UnusableKey(s"the account's key is a ${accountKey.kind} key, and must be a P-256 one")
+      )
     val session = Session(self)
     defer session.close()
     body(session)

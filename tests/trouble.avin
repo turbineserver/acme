@@ -249,7 +249,9 @@ damagedStorage()
   assertEq(w.events().drop(told).map(e -> e is Damaged(_, _, _)), [true, false])
   assert(last.allValid())
 
-@test("an instance that has the certificate puts it back where the stored one is damaged, with no order")
+@test(
+  "an instance that has the certificate puts it back where the stored one is damaged, with no order"
+)
 putBack()
   val w = World()
   defer w.stop()
@@ -286,7 +288,9 @@ fileModes()
       assertEq((dir, fs.permissions(s"${w.dir}/$dir").ok.get), (dir, 0o700))
   assertEq(fs.permissions(w.dir), Ok(0o700))
 
-@test("a directory that was there keeps its permissions, and one that cannot be made fails the start")
+@test(
+  "a directory that was there keeps its permissions, and one that cannot be made fails the start"
+)
 rootDirectory()
   val w = World()
   defer w.stop()
@@ -365,7 +369,9 @@ unsaved()
   certificates.check()
   assertEq(w.orders(), 0)
 
-@test("a certificate that could not be stored is presented all the same, and stored at a later look")
+@test(
+  "a certificate that could not be stored is presented all the same, and stored at a later look"
+)
 storedLater()
   val w = World()
   defer w.stop()

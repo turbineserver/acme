@@ -209,16 +209,16 @@ private handlerOf(
               _ -> problem(404, "malformed", s"nothing at $path")
     if what == "GET /directory" then answer
     else
-      answer.withHeader(
-        "Replay-Nonce",
-        books.with(b -> b.freshNonce()),
-      ).withHeader("Cache-Control", "no-store")
+      answer.withHeader("Replay-Nonce", books.with(b -> b.freshNonce())).withHeader(
+        "Cache-Control", "no-store"
+      )
 
 private directoryOf(plan: Plan, base: string) -> Response
-  val meta = if plan.terms then Json.obj((
-    "termsOfService",
-    Str("https://authority.example/terms"),
-  )) else Json.obj()
+  val meta =
+    if plan.terms
+      Json.obj(("termsOfService", Str("https://authority.example/terms")))
+    else
+      Json.obj()
   Response.json(
     200,
     Json.obj(

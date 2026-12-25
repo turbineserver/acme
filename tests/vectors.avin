@@ -52,7 +52,9 @@ rfcThumbprint()
   )
   assertEq(thumbprintOf(jwk), "NzbLsXh8uDCcd-6MNwXF4W_7noWXFZAfHkxZsRGC9Xs")
 
-@test("RFC 7515's key given to the client is the `jwk` of its new account, and then its `kid` alone")
+@test(
+  "RFC 7515's key given to the client is the `jwk` of its new account, and then its `kid` alone"
+)
 rfcKeyInHeaders()
   val b = Bench(accountKey = rfcKey())
   defer b.stop()

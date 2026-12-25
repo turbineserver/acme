@@ -427,11 +427,8 @@ class AutoCertificates(
         val (again, remade) = accountFor(Some(account.url))?
         again.obtain(remade, key, [site.name], shown).mapErr(e -> Declined(e))?
       Err(e) -> return Err(Declined(e))
-    servingIn(
-      certificateText(chain, key),
-      site.name,
-      share(),
-    ).mapErr(reason -> Declined(WrongCertificate(reason)))
+    servingIn(certificateText(chain, key), site.name, share()).mapErr(reason ->
+      Declined(WrongCertificate(reason)))
 
   // The account in the storage, and a client for it; it is made where there is none, or where its URL is
   // `forgotten`.
@@ -454,10 +451,9 @@ class AutoCertificates(
         if stored.isEmpty then
           storage.write(keys.account, StoredAccount(key, None).toText()).mapErr(r -> Unkept(r))?
         val account = client.register(contacts, agreesToTerms).mapErr(e -> Declined(e))?
-        storage.write(
-          keys.account,
-          StoredAccount(key, Some(account.url)).toText(),
-        ).mapErr(r -> Unkept(r))?
+        storage
+          .write(keys.account, StoredAccount(key, Some(account.url)).toText())
+          .mapErr(r -> Unkept(r))?
         Ok((client, account))
 
   // How long to wait after attempt number `attempts` has failed.

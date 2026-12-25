@@ -245,7 +245,12 @@ private class Session(private val settings: AcmeClient)
     val limit = if left < settings.requestTimeout then left else settings.requestTimeout
     // The request's own limit is the only one: a silent authority is waited for as long as it says, past the
     // HTTP client's bound on each read and write.
-    val bounded = request.withTls(settings.tls).withTimeout(Duration.Zero).withConnectTimeout(limit).withTotalTimeout(limit).withoutDecoding()
+    val bounded = request
+      .withTls(settings.tls)
+      .withTimeout(Duration.Zero)
+      .withConnectTimeout(limit)
+      .withTotalTimeout(limit)
+      .withoutDecoding()
     client.send(bounded) match
       Ok(response) ->
         response.header("Replay-Nonce") match

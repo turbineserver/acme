@@ -123,7 +123,9 @@ severalNotAuthorized()
     other -> fail(s"answered $other")
   assert(b.site.isTidy())
 
-@test("a challenge that cannot be presented ends the request, and is withdrawn with those before it")
+@test(
+  "a challenge that cannot be presented ends the request, and is withdrawn with those before it"
+)
 notPresented()
   val b = Bench(broken = "b.example")
   defer b.stop()
@@ -171,9 +173,9 @@ badReplies()
   for path in ["/directory", "/order", "/authorization/0", "/finalize/0", "/certificate/0"]
     val b = Bench(Plan(intercept = (p, n) ->
       // The directory's first reading is the registration's.
-      if p == path and (p != "/directory" or n > 1) then Some(Response.json(
-        200, "{\"status\": "
-      ).withHeader("Location", "http://127.0.0.1/order/0"))
+      if p == path and (p != "/directory" or n > 1) then Some(
+        Response.json(200, "{\"status\": ").withHeader("Location", "http://127.0.0.1/order/0")
+      )
       else None))
     defer b.stop()
     b.obtain(["www.example.com"]) match
@@ -358,7 +360,9 @@ waitTooLong()
   assert(monotonic() - start < seconds(10))
   assert(b.site.isTidy())
 
-@test("a request with no answer ends at its own timeout, and at the time limit where that is sooner")
+@test(
+  "a request with no answer ends at its own timeout, and at the time limit where that is sooner"
+)
 slowAnswers()
   val plan = Plan(intercept = (p, _) ->
     if p == "/order" then sleep(seconds(3))

@@ -42,7 +42,9 @@ readmeStaging(usual: TlsServer)
       if e.isTrouble then eprintln(s"page the operator: $e")
   )
   for s in certificates.status()
-    println(s"${s.name}: until ${s.notAfter}, renewed at ${s.renewAt}, ${s.failure.map(f -> f.reason)}")
+    println(
+      s"${s.name}: until ${s.notAfter}, renewed at ${s.renewAt}, ${s.failure.map(f -> f.reason)}"
+    )
 
 readmeSharing(certificates: AutoCertificates, table: RouteTable)
   val sharing = ListenOptions(reusePort = true, connections = ServerListen.connections)

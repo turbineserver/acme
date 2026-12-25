@@ -49,7 +49,9 @@ readmeMain()
     Ok(chain) -> println(s"a certificate until ${chain.notAfter}:\n${chain.toPem()}")
     Err(e) -> eprintln(e.toString)
 
-@test("the README's responder shows a page while its challenge is presented, and obtains a certificate")
+@test(
+  "the README's responder shows a page while its challenge is presented, and obtains a certificate"
+)
 readmeServed()
   val pages = Pages()
   val server = http.serve("127.0.0.1", 0, pages.handler()).ok.get

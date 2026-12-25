@@ -73,7 +73,9 @@ pagesOnPort80()
     assertEq(http.send(Request("GET", url + path, [("Host", "localhost")])).ok.get.status, 404)
   pages.stop().ok.get
 
-@test("a program started again presents the certificate it has, without asking the authority anything")
+@test(
+  "a program started again presents the certificate it has, without asking the authority anything"
+)
 restarted()
   val w = World()
   defer w.stop()
@@ -132,7 +134,9 @@ private storeOwn(w: World) -> string
   fs.writeText(w.file("/certificates/"), pem + key.toPem()).ok.get
   pem
 
-@test("a certificate with a third of its life left is renewed, and a connection made before goes on")
+@test(
+  "a certificate with a third of its life left is renewed, and a connection made before goes on"
+)
 renewed()
   val w = World()
   defer w.stop()

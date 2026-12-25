@@ -7,8 +7,8 @@ the protocol's client (RFC 8555), for a program that wants to ask for certificat
 
 ```hocon
 dependencies {
-  acme { git = "github.com/turbineserver/acme", version = "0.0.6" }
-  turbine { git = "github.com/turbineserver/turbine", version = "0.0.26" }
+  acme { git = "github.com/turbineserver/acme", version = "0.0.7" }
+  turbine { git = "github.com/turbineserver/turbine", version = "0.0.27" }
 }
 ```
 

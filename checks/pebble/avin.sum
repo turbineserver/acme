@@ -5,3 +5,5 @@ github.com/avin-lang/json v0.0.10 sha256:664a1d6fc3dbcf392b3973908746892ba636fbb
 github.com/turbineserver/turbine v0.0.24 sha256:50451b4dc3ff17534f02dffda2bfa444dbd540890402722056e1ad9d5805307b
 github.com/avin-lang/json v0.0.11 sha256:1270f59a6fa7ecb0cc48376deaf725fd07594f1e3097f3c48c7ed7df5304589e
 github.com/turbineserver/turbine v0.0.26 sha256:80123706e8fbed3b64f744d4c616a5deea78051ee15a1d3d0d15a655d2773a1e
+github.com/turbineserver/turbine v0.0.27 sha256:8cad3099ca00346af8a9597fc485a3e12d2883dadfd9b962a4a4902b78e7dbcc
+github.com/avin-lang/json v0.0.13 sha256:a54a808195a2a7298bdc7b139c1c246dec71e2f5f62d68eb13fc0dfcca0dab4d

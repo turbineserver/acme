@@ -3,6 +3,7 @@ module dev.turbineserver.acme
 // What an authority says went wrong, and the errors a request for a certificate ends with.
 
 import avin.crypto.CryptoError
+import avin.net.Url
 import avin.net.http.HttpError
 import avin.time.Duration
 
@@ -37,7 +38,8 @@ impl Display for Problem
 // A name the authority did not accept as the program's, and why.
 data FailedName(name: string, problem: Problem)
 
-// Why an authority gave no certificate, or no account. No error holds a private key.
+// Why an authority gave no certificate, or no account. No error holds a private key. A URL is held as it
+// was given, and `message` shows it with `***` for its user name and password.
 data AcmeError
   // A wildcard name, which an authority gives a certificate for only after a DNS-01 challenge.
   WildcardName(name: string)
@@ -87,11 +89,12 @@ impl Error for AcmeError
     NoNames -> "a certificate needs at least one name"
     UnusableKey(reason) -> reason
     SigningFailed(_) -> "the key did not sign"
-    TermsNotAgreed(terms) -> s"the authority's terms of service are not agreed to: $terms"
+    TermsNotAgreed(terms) ->
+      s"the authority's terms of service are not agreed to: ${Url.redact(terms)}"
     AccountNotValid(status) -> s"the account is $status"
-    HttpFailed(url, _) -> s"asking $url"
-    InsecureUrl(url) -> s"the authority gave a URL that is not https: $url"
-    BadReply(url, reason) -> s"the reply from $url is not ACME's: $reason"
+    HttpFailed(url, _) -> s"asking ${Url.redact(url)}"
+    InsecureUrl(url) -> s"the authority gave a URL that is not https: ${Url.redact(url)}"
+    BadReply(url, reason) -> s"the reply from ${Url.redact(url)} is not ACME's: $reason"
     RateLimited(problem, after) ->
       s"the authority limits the rate of requests: $problem${waiting(after)}"
     Refused(problem, after) -> s"the authority refused: $problem${waiting(after)}"

@@ -1,0 +1,112 @@
+module tests
+
+// A user name and password in a URL are never shown, and are sent and kept as they were given.
+import avin.crypto.{EcP256Key, generatePrivateKey}
+import avin.fs
+import avin.net.http.{Response, TooLarge}
+import avin.time.hours
+
+import dev.turbineserver.acme.{
+  Account, AcmeClient, AcmeError, Authority, BadReply, HttpFailed, InsecureUrl, TermsNotAgreed
+}
+
+// `url` with `userInfo` written before its host.
+private credentialed(url: string, userInfo: string) -> string = url.replace("://", s"://$userInfo@")
+
+// Each error that names `url`, with its message where the URL is shown as `shown`.
+private naming(url: string, shown: string) -> Vector[(AcmeError, string)] = [
+  (TermsNotAgreed(url), s"the authority's terms of service are not agreed to: $shown"),
+  (InsecureUrl(url), s"the authority gave a URL that is not https: $shown"),
+  (BadReply(url, "it has no Location"), s"the reply from $shown is not ACME's: it has no Location"),
+]
+
+private shows(url: string, shown: string)
+  for (error, said) in naming(url, shown)
+    assertEq(error.message, said)
+    assertEq(error.toString, said)
+
+@test("an error shows *** for a user name and password, and holds the URL as given")
+credentialsHidden()
+  shows("https://ann:s3cret@ca.example/directory", "https://***@ca.example/directory")
+  InsecureUrl("http://ann:s3cret@ca.example/a") match
+    InsecureUrl(url) -> assertEq(url, "http://ann:s3cret@ca.example/a")
+    other -> fail(s"answered $other")
+
+@test("a user name with no password is hidden")
+userNameAloneHidden()
+  shows("https://t0ken@ca.example/directory", "https://***@ca.example/directory")
+  shows("https://t0ken:@ca.example/directory", "https://***@ca.example/directory")
+
+@test("a percent-encoded password is hidden")
+encodedPasswordHidden()
+  shows("https://ann:p%40ss%3Aw0rd@ca.example/directory", "https://***@ca.example/directory")
+
+@test("a URL with no user name or password is shown as written")
+plainUrlUnchanged()
+  shows("https://ca.example/directory", "https://ca.example/directory")
+  shows("HTTPS://CA.example:443/a@b?to=c@d", "HTTPS://CA.example:443/a@b?to=c@d")
+
+@test("a failed request shows *** in its message and its cause, and was asked of the whole URL")
+failedRequestHidden()
+  val b = Bench()
+  defer b.stop()
+  val directory = credentialed(b.authority.directory, "ann:p%40ss")
+  val client =
+    AcmeClient(Authority(directory), generatePrivateKey(EcP256Key), maxResponseBytes = 10)
+  val error = client.findAccount().err.get
+  error match
+    HttpFailed(url, TooLarge(_)) -> assertEq(url, directory)
+    other -> fail(s"answered $other")
+  assertEq(error.message, s"asking ${credentialed(b.authority.directory, "***")}")
+  assert(not error.toString.contains("p%40ss"))
+  assert(not error.toString.contains("ann"))
+  assertEq(b.authority.count("GET /directory"), 1)
+
+@test("a URL that is none shows nothing of its password")
+unreadableUrlHidden()
+  val b = Bench()
+  defer b.stop()
+  val client = AcmeClient(Authority("https://ann:s3cret@[bad"), generatePrivateKey(EcP256Key))
+  val error = client.findAccount().err.get
+  assert(error is HttpFailed("https://ann:s3cret@[bad", _))
+  assert(not error.toString.contains("s3cret"))
+
+@test("a request is signed for and sent to the whole URL the directory gives")
+wholeUrlSent()
+  val first = Bench()
+  defer first.stop()
+  val account = credentialed(first.authority.url, "ann:p%40ss") + "/account"
+  val directory = s"""
+    {"newNonce": "${first.authority.url}/nonce", "newAccount": "$account",
+      "newOrder": "${first.authority.url}/order"}
+    """
+  val second = Bench(Plan(intercept = (p, _) ->
+    if p == "/directory" then Some(Response.json(200, directory)) else None))
+  defer second.stop()
+  assert(second.client.findAccount().isErr)
+  assertEq(first.authority.headers().last.get("url").flatMap(u -> u.asString), Some(account))
+
+@test("a key of the storage holds nothing of the authority's user name and password")
+storageKeysHidden()
+  val w = World()
+  defer w.stop()
+  val certificates = w.certificates(url = credentialed(w.authority.directory, "ann:s3cret"))
+  val server = w.serve(certificates)
+  defer server.shutdown()
+  certificates.check()
+  assert(certificates.allValid())
+  assert(w.has("/account.json"))
+  assert(w.has("/certificates/"))
+  for file in w.files()
+    assert(not file.contains("s3cret"), file)
+    assert(not file.contains("ann"), file)
+  // The account is kept under a key named in the event that says it cannot be read.
+  fs.writeText(w.file("/account.json"), "nothing").ok.get
+  w.pass(2400.hours)
+  val next = w.certificates(url = credentialed(w.authority.directory, "ann:s3cret"))
+  val again = w.serve(next)
+  defer again.shutdown()
+  next.check()
+  val shown = w.events().map(e -> e.toString).mkString("\n")
+  assert(shown.contains("account.json"), shown)
+  assert(not shown.contains("s3cret"), shown)

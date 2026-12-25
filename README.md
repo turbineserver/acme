@@ -7,7 +7,7 @@ the protocol's client (RFC 8555), for a program that wants to ask for certificat
 
 ```hocon
 dependencies {
-  acme { git = "github.com/turbineserver/acme", version = "0.0.5" }
+  acme { git = "github.com/turbineserver/acme", version = "0.0.6" }
   turbine { git = "github.com/turbineserver/turbine", version = "0.0.26" }
 }
 ```
@@ -68,7 +68,8 @@ made.
 | `…/challenges/<name>.json` | the challenge being shown for a name |
 | `locks/…` | the lock files |
 
-Each authority has its own directory, so a staging certificate is never taken for a real one. Every
+Each authority has its own directory, so a staging certificate is never taken for a real one. A user
+name and password in the authority's URL are not part of the readable name. Every
 file is `0600` from the moment it exists, a replaced one included, and every directory made is `0700`
 (a `dir` that was already there keeps its permissions). A file is written beside its place, synced, and
 renamed over it, so a reader or a crash sees the old text or the new, never part of one. A name long
@@ -118,7 +119,9 @@ is renewed, the last `CertificateFailure` (its reason, attempts, when it failed 
 and a storage problem while there is one. `allValid()` says whether every name has a certificate valid
 now, for a health check. `onEvent` is given each `CertificateEvent`: `Obtained`, `PickedUp`, `Failed`
 (with the client's `AcmeError`), `Damaged` and `StorageFailed`; unless given, `logEvent` writes them
-to the log, trouble as warnings. Neither holds a private key, nor does anything else shown.
+to the log, trouble as warnings. Neither holds a private key, nor does anything else shown. An error or
+event that names a URL shows `***` for its user name and password; the error's own fields hold the URL
+as it was given.
 
 ```avin
 val certificates = AutoCertificates(

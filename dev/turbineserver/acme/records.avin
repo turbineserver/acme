@@ -5,6 +5,7 @@ module dev.turbineserver.acme
 import avin.crypto.{EcP256Key, PrivateKey, privateKeyFromPem, sha256}
 import avin.crypto.x509.{Certificate, certificatesFromPem}
 import avin.encoding.toHex
+import avin.net.Url
 import avin.net.tls.TlsServer
 import avin.time.{Duration, Instant, epochMicros}
 import dev.avinlang.json
@@ -24,8 +25,10 @@ private class StorageKeys(authority: Authority): Sendable
   challenge(name: string) -> string = s"$base/challenges/${nameOf(name)}.json"
 
 // `url` as part of a key: what can be read of it, and enough of its digest to tell it from every other.
+// Keys are named in events and are file names, so nothing of a user name or password is read from it.
 private partOf(url: string) -> string
-  val plain = url.stripPrefix("https://").stripPrefix("http://").toLower.map(c ->
+  val shown = Url.redact(url)
+  val plain = shown.stripPrefix("https://").stripPrefix("http://").toLower.map(c ->
     if 'a' <= c <= 'z' or '0' <= c <= '9' or c == '.' or c == '-' then c else '-')
   val short = if plain.byteLength > 80 then plain.slice(0, 80) else plain
   s"authority-$short-${toHex(sha256(url)).slice(0, 12)}"

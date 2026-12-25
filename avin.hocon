@@ -1,4 +1,4 @@
-package { name = "acme", version = "0.0.5", avin = "0.0.83", description = "Certificates for turbine from an ACME authority such as Let's Encrypt" }
+package { name = "acme", version = "0.0.6", avin = "0.0.83", description = "Certificates for turbine from an ACME authority such as Let's Encrypt" }
 
 dependencies {
   turbine { git = "github.com/turbineserver/turbine", version = "0.0.26" }
